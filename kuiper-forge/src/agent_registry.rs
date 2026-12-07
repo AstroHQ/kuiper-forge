@@ -6,7 +6,9 @@
 // Allow dead code for fields/methods that may be useful for future features
 
 use anyhow::{Result, anyhow};
-use kuiper_agent_proto::{AgentMessage, AgentStatus, CoordinatorMessage, ImageInfo, ImageUpdate};
+use kuiper_agent_proto::{
+    AgentMessage, AgentPayload, AgentStatus, CoordinatorMessage, ImageInfo, ImageUpdate,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -797,7 +799,17 @@ impl AgentRegistry {
             .get(agent_id)
             .await
             .ok_or_else(|| anyhow!("Agent not found: {agent_id}"))?;
+        Self::send_command_to(&agent, command, command_id, timeout).await
+    }
 
+    /// [`Self::send_command`] to an agent connection already looked up, so a check made on it (e.g. what it supports)
+    /// holds for the agent the command reaches, even if the same ID reconnects meanwhile.
+    pub async fn send_command_to(
+        agent: &Arc<RwLock<ConnectedAgent>>,
+        command: CoordinatorMessage,
+        command_id: &str,
+        timeout: Duration,
+    ) -> Result<AgentMessage> {
         // Register pending command
         let rx = {
             let agent = agent.read().await;
@@ -842,6 +854,10 @@ impl AgentRegistry {
 
     /// Handle a response from an agent
     pub async fn handle_response(&self, agent_id: &str, command_id: &str, response: AgentMessage) {
+        // a refused image check never reports a result; forget it even if nobody waits on the ack any more
+        if matches!(&response.payload, Some(AgentPayload::Ack(ack)) if !ack.accepted) {
+            self.forget_image_check(agent_id, command_id).await;
+        }
         if self.get(agent_id).await.is_some()
             && !self.try_complete(agent_id, command_id, response).await
         {
@@ -888,7 +904,7 @@ impl AgentRegistry {
         }
     }
 
-    /// Forget a check the agent turned down, so it doesn't wait for a result that won't come.
+    /// Forget a check the agent turned down, so it doesn't wait for a result that won't come. No-op for other ids.
     pub async fn forget_image_check(&self, agent_id: &str, command_id: &str) {
         if let Some(agent) = self.get(agent_id).await {
             agent.write().await.images.pending_checks.remove(command_id);

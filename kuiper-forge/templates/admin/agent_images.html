@@ -3,7 +3,7 @@
 <div class="card" id="images">
     <header>
         <h2>Images{% if img.updates_available() > 0 %} <span class="badge" data-variant="outline" data-status="warn" id="images-available">{{ img.updates_available() }} update{% if img.updates_available() != 1 %}s{% endif %} available</span>{% endif %}</h2>
-        <p>The agent refreshes the images its own config names, from their OCI source, and skips any whose source hasn't changed. Running VMs keep the image they started with.</p>
+        <p>The agent refreshes the images its own config names, from their OCI source{% if img.checks_supported %}, and skips any whose source hasn't changed{% endif %}. Running VMs keep the image they started with.</p>
     </header>
     <section>
     {% if let Some(n) = img.notice %}
@@ -119,7 +119,7 @@
 
     <h3 style="margin-top: 20px">Schedule</h3>
     <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/schedule" class="schedule-form">
-        <label><input type="checkbox" name="enabled" value="on"{% if img.schedule.enabled %} checked{% endif %}> Update changed images every</label>
+        <label><input type="checkbox" name="enabled" value="on"{% if img.schedule.enabled %} checked{% endif %}> Update {% if img.checks_supported %}changed {% endif %}images every</label>
         <input type="number" name="interval_hours" min="1" max="720" value="{{ img.schedule.interval_hours }}" class="input" style="width: 6rem"> hours
         <button type="submit" class="btn" data-variant="outline">Save schedule</button>
     </form>

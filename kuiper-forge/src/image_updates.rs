@@ -233,19 +233,26 @@ async fn send_command(
     names: Vec<String>,
     check_only: bool,
 ) -> Result<(), SendError> {
-    let images = registry
-        .images(agent_id)
+    // one lookup: what's checked here is what the command reaches, even if the agent reconnects meanwhile
+    let agent = registry
+        .get(agent_id)
         .await
         .ok_or(SendError::NotConnected)?;
-    if !images.supported {
-        return Err(SendError::Unsupported);
-    }
-    // an agent from before check_only ignores it and would pull
-    if check_only && !images.checks_supported {
-        return Err(SendError::ChecksUnsupported);
+    let command_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut agent = agent.write().await;
+        if !agent.images.supported {
+            return Err(SendError::Unsupported);
+        }
+        // an agent from before check_only ignores it and would pull
+        if check_only && !agent.images.checks_supported {
+            return Err(SendError::ChecksUnsupported);
+        }
+        if check_only {
+            agent.images.pending_checks.insert(command_id.clone());
+        }
     }
 
-    let command_id = uuid::Uuid::new_v4().to_string();
     info!(
         agent_id = %agent_id,
         command_id = %command_id,
@@ -253,9 +260,6 @@ async fn send_command(
         "Sending image {}",
         if check_only { "check" } else { "update" }
     );
-    if check_only {
-        registry.expect_image_check(agent_id, &command_id).await;
-    }
     let command = CoordinatorMessage {
         payload: Some(CoordinatorPayload::UpdateImages(UpdateImagesCommand {
             command_id: command_id.clone(),
@@ -263,8 +267,7 @@ async fn send_command(
             check_only,
         })),
     };
-    let sent = registry
-        .send_command(agent_id, command, &command_id, ACK_TIMEOUT)
+    let sent = AgentRegistry::send_command_to(&agent, command, &command_id, ACK_TIMEOUT)
         .await
         .map_err(|e| {
             let e = e.to_string();
@@ -289,7 +292,12 @@ async fn send_command(
             .as_ref()
             .is_err_and(|e| !matches!(e, SendError::Timeout))
     {
-        registry.forget_image_check(agent_id, &command_id).await;
+        agent
+            .write()
+            .await
+            .images
+            .pending_checks
+            .remove(&command_id);
     }
     sent
 }

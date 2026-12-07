@@ -98,7 +98,10 @@ impl ImagesNotice {
                 "Image update sent. The agent pulls in the background; refresh to see progress.",
                 false,
             ),
-            "busy" => ("The agent is already updating its images.", true),
+            "busy" => (
+                "The agent is already checking or updating its images.",
+                true,
+            ),
             "offline" => ("The agent isn't connected.", true),
             "unsupported" => (
                 "This agent can't update its images. Update the agent first.",
