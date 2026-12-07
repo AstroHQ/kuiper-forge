@@ -5,9 +5,14 @@ defmodule KuiperCoordinator.ImageUpdates do
   images its own config names (D1); the coordinator just says when.
   """
   import Ecto.Query
+  require Logger
 
+  alias Cirunner.Agent.{AgentStatus, CommandAck, CommandResult, UpdateImagesCommand}
+  alias KuiperCoordinator.AgentRegistry
   alias KuiperCoordinator.ImageUpdates.Schedule
   alias KuiperCoordinator.Repo
+
+  @ack_timeout 15_000
 
   @doc "The agent's schedule, or nil when it has none."
   def get_schedule(agent_id), do: Repo.get(Schedule, agent_id)
@@ -58,9 +63,56 @@ defmodule KuiperCoordinator.ImageUpdates do
     |> Repo.update()
   end
 
+  @doc "The images in the agent's last AgentStatus ([] when it isn't connected)."
+  def images(agent_id) do
+    case AgentRegistry.lookup(agent_id) do
+      %{status: %AgentStatus{images: images}} -> images
+      _ -> []
+    end
+  end
+
+  @doc "True when the connected agent reports supports_image_updates."
+  def supported?(agent_id) do
+    match?(%{status: %AgentStatus{supports_image_updates: true}}, AgentRegistry.lookup(agent_id))
+  end
+
   @doc """
-  Sends an UpdateImagesCommand to a connected agent that reports supports_image_updates.
-  Placeholder until the proto from #47 lands: nothing can be sent yet.
+  Sends an UpdateImagesCommand for `names` (empty = every image the agent can update) to a
+  connected agent that reports supports_image_updates, and waits for its ack. The pull itself
+  runs on the agent; its UpdateImagesResult arrives later as an `{:agent_event, id, {:result, _}}`
+  broadcast. An agent already updating refuses ("already running"): `{:error, :busy}`, which callers treat
+  as not run rather than failed.
   """
-  def send_update(_agent_id), do: {:error, :unsupported}
+  def send_update(agent_id, names \\ []) do
+    case AgentRegistry.lookup(agent_id) do
+      nil ->
+        {:error, :not_connected}
+
+      %{status: %AgentStatus{supports_image_updates: true}} ->
+        command_id = Ecto.UUID.generate()
+        cmd = %UpdateImagesCommand{command_id: command_id, images: names}
+        Logger.info("image update sent to #{agent_id} (#{describe(names)})")
+
+        agent_id
+        |> AgentRegistry.send_command(command_id, {:update_images, cmd}, @ack_timeout)
+        |> reply()
+
+      _ ->
+        {:error, :unsupported}
+    end
+  end
+
+  defp reply({:ok, %CommandAck{accepted: true}}), do: :ok
+  defp reply({:ok, %CommandResult{success: true}}), do: :ok
+  defp reply({:ok, %{error: error}}), do: refusal(error)
+  defp reply({:error, _} = error), do: error
+
+  defp refusal(error) do
+    if String.contains?(String.downcase(error), ["busy", "already running"]),
+      do: {:error, :busy},
+      else: {:error, error}
+  end
+
+  defp describe([]), do: "all images"
+  defp describe(names), do: Enum.join(names, ", ")
 end

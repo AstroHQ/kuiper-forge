@@ -2,7 +2,7 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
   @moduledoc """
   Checks the image-update schedules every minute and sends an update to each agent that is due.
   A due agent that isn't connected, or doesn't support image updates, is skipped until its next
-  interval. The send goes through `:image_update_sender` (a 1-arity fun of the agent id) so tests
+  interval. A busy agent (already updating) isn't counted as run: it's tried again next tick. The send goes through `:image_update_sender` (a 1-arity fun of the agent id) so tests
   can swap it.
   """
   use GenServer
@@ -14,6 +14,13 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: opts[:name] || __MODULE__)
+
+  @doc "The supervised scheduler, or nil when `image_update_scheduler: false` (tests)."
+  def child do
+    if Application.get_env(:kuiper_coordinator, :image_update_scheduler, true),
+      do: __MODULE__,
+      else: nil
+  end
 
   @doc "Runs one check now (tests, and the first tick)."
   def tick(server \\ __MODULE__, now \\ DateTime.utc_now()),
@@ -47,7 +54,7 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
           Logger.warning("scheduled image update for #{s.agent_id} skipped: #{inspect(other)}")
       end
 
-      {:ok, _} = ImageUpdates.mark_run(s, now)
+      if result != {:error, :busy}, do: {:ok, _} = ImageUpdates.mark_run(s, now)
       {s.agent_id, result}
     end
   end
