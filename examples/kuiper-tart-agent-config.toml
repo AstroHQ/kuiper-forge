@@ -130,6 +130,13 @@ max_total_vms = 5
 # image = "ghcr.io/cirruslabs/ubuntu:latest"
 # pool = 1
 
+# Image updates: the coordinator can tell the agent to refresh its images (Update now, or on a schedule), so new
+# images don't need a login on each host. An OCI image is refreshed with `tart pull`. A local image is rebuilt from
+# the OCI ref given here: the agent pulls it, clones it, and swaps the clone in under the local name once no runner
+# is being cloned from it. Local images without an entry aren't updated.
+# [tart.image_sources]
+# "macos-sequoia-xcode16" = "ghcr.io/cirruslabs/macos-sequoia-xcode:16"
+
 # =============================================================================
 # SSH Configuration for VM Access
 # =============================================================================

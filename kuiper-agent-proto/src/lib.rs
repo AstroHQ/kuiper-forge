@@ -17,8 +17,9 @@ pub use proto::registration_service_server::{RegistrationService, RegistrationSe
 pub use proto::{
     AgentMessage, AgentStatus, CapacityLimit, CommandAck, CommandResult, CoordinatorMessage,
     CreateRunnerCommand, CreateRunnerResult, DestroyRunnerCommand, DestroyRunnerResult,
-    ForgejoRunner, LabelSet, LogBatch, LogRecord, Ping, Pong, RegisterRequest, RegisterResponse,
-    RunnerEvent, RunnerTimings, UploadLogsResponse, VmInfo,
+    ForgejoRunner, ImageInfo, ImageUpdate, LabelSet, LogBatch, LogRecord, Ping, Pong,
+    RegisterRequest, RegisterResponse, RunnerEvent, RunnerTimings, UpdateImagesCommand,
+    UpdateImagesResult, UploadLogsResponse, VmInfo,
 };
 
 // Re-export the payload enums for pattern matching

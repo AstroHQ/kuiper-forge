@@ -22,9 +22,9 @@
 use crate::log_upload::{self, LogCapture};
 use crate::{AgentCertStore, AgentConfig, AgentConnector, Error, Result};
 use kuiper_agent_proto::{
-    AgentMessage, AgentPayload, AgentServiceClient, AgentStatus, CommandAck, CoordinatorMessage,
-    CoordinatorPayload, CreateRunnerCommand, DestroyRunnerCommand, Ping, Pong, RunnerEvent,
-    RunnerEventType, RunnerTimings,
+    AgentMessage, AgentPayload, AgentServiceClient, AgentStatus, CommandAck, CommandResult,
+    CoordinatorMessage, CoordinatorPayload, CreateRunnerCommand, DestroyRunnerCommand, Ping, Pong,
+    RunnerEvent, RunnerEventType, RunnerTimings, UpdateImagesCommand,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -47,6 +47,8 @@ pub enum RunnerCommand {
     Create(CreateRunnerCommand),
     /// Destroy a runner VM.
     Destroy(DestroyRunnerCommand),
+    /// Refresh images from their sources.
+    UpdateImages(UpdateImagesCommand),
 }
 
 /// Handle for sending the events an agent generates back to the coordinator.
@@ -100,6 +102,11 @@ impl EventSender {
         .await
     }
 
+    /// Report how a command ended, for commands answered with a result (say, UpdateImages).
+    pub async fn command_result(&self, result: CommandResult) -> Result<()> {
+        self.send(AgentPayload::Result(result)).await
+    }
+
     async fn send(&self, payload: AgentPayload) -> Result<()> {
         self.tx
             .send(AgentMessage {
@@ -125,7 +132,7 @@ pub struct Connection {
 ///
 /// The driver connects to the coordinator (reconnecting with exponential backoff,
 /// capped at `max_delay`), runs the status stream, answers pings, forwards
-/// Create/Destroy commands, and sends agent events. `status` is the agent's live
+/// the coordinator's commands, and sends agent events. `status` is the agent's live
 /// status; the driver pushes its latest value on change and every
 /// [`STATUS_INTERVAL`].
 pub fn connect(
@@ -342,6 +349,16 @@ async fn handle_inbound(
             );
             command_tx
                 .send(RunnerCommand::Destroy(cmd))
+                .await
+                .map_err(|_| Error::ChannelSend)?;
+        }
+        CoordinatorPayload::UpdateImages(cmd) => {
+            info!(
+                "Received UpdateImages command: {} ({:?})",
+                cmd.command_id, cmd.images
+            );
+            command_tx
+                .send(RunnerCommand::UpdateImages(cmd))
                 .await
                 .map_err(|_| Error::ChannelSend)?;
         }

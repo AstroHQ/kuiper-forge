@@ -118,6 +118,23 @@ defmodule Cirunner.Agent.AgentStatus do
   field :agent_version, 10, type: :string, json_name: "agentVersion"
   field :limits, 11, repeated: true, type: Cirunner.Agent.CapacityLimit
   field :runner_kinds, 12, repeated: true, type: :string, json_name: "runnerKinds"
+  field :images, 13, repeated: true, type: Cirunner.Agent.ImageInfo
+  field :supports_image_updates, 14, type: :bool, json_name: "supportsImageUpdates"
+end
+
+defmodule Cirunner.Agent.ImageInfo do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "cirunner.agent.ImageInfo",
+    protoc_gen_elixir_version: "0.17.1",
+    syntax: :proto3
+
+  field :name, 1, type: :string
+  field :source, 2, type: :string
+  field :updated_at, 3, type: :int64, json_name: "updatedAt"
+  field :last_error, 4, type: :string, json_name: "lastError"
+  field :updating, 5, type: :bool
 end
 
 defmodule Cirunner.Agent.CapacityLimit do
@@ -251,6 +268,11 @@ defmodule Cirunner.Agent.CommandResult do
     type: Cirunner.Agent.DestroyRunnerResult,
     json_name: "destroyRunner",
     oneof: 0
+
+  field :update_images, 6,
+    type: Cirunner.Agent.UpdateImagesResult,
+    json_name: "updateImages",
+    oneof: 0
 end
 
 defmodule Cirunner.Agent.CreateRunnerResult do
@@ -272,6 +294,30 @@ defmodule Cirunner.Agent.DestroyRunnerResult do
     full_name: "cirunner.agent.DestroyRunnerResult",
     protoc_gen_elixir_version: "0.17.1",
     syntax: :proto3
+end
+
+defmodule Cirunner.Agent.UpdateImagesResult do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "cirunner.agent.UpdateImagesResult",
+    protoc_gen_elixir_version: "0.17.1",
+    syntax: :proto3
+
+  field :images, 1, repeated: true, type: Cirunner.Agent.ImageUpdate
+end
+
+defmodule Cirunner.Agent.ImageUpdate do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "cirunner.agent.ImageUpdate",
+    protoc_gen_elixir_version: "0.17.1",
+    syntax: :proto3
+
+  field :name, 1, type: :string
+  field :success, 2, type: :bool
+  field :error, 3, type: :string
 end
 
 defmodule Cirunner.Agent.Pong do
@@ -304,6 +350,11 @@ defmodule Cirunner.Agent.CoordinatorMessage do
     oneof: 0
 
   field :ping, 3, type: Cirunner.Agent.Ping, oneof: 0
+
+  field :update_images, 4,
+    type: Cirunner.Agent.UpdateImagesCommand,
+    json_name: "updateImages",
+    oneof: 0
 end
 
 defmodule Cirunner.Agent.CreateRunnerCommand do
@@ -348,6 +399,18 @@ defmodule Cirunner.Agent.DestroyRunnerCommand do
 
   field :command_id, 1, type: :string, json_name: "commandId"
   field :vm_id, 2, type: :string, json_name: "vmId"
+end
+
+defmodule Cirunner.Agent.UpdateImagesCommand do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "cirunner.agent.UpdateImagesCommand",
+    protoc_gen_elixir_version: "0.17.1",
+    syntax: :proto3
+
+  field :command_id, 1, type: :string, json_name: "commandId"
+  field :images, 2, repeated: true, type: :string
 end
 
 defmodule Cirunner.Agent.Ping do
