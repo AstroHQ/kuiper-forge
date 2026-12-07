@@ -40,6 +40,7 @@ pub(crate) async fn images_view(
     ImagesView {
         online,
         supported: live.supported,
+        checks_supported: live.checks_supported,
         images: live
             .images
             .into_iter()
@@ -103,6 +104,10 @@ impl ImagesNotice {
                 "This agent can't update its images. Update the agent first.",
                 true,
             ),
+            "check_unsupported" => (
+                "This agent version can't check its images without pulling them. Update the agent to use Check now.",
+                true,
+            ),
             "timeout" => ("The agent didn't answer in time.", true),
             "failed" => (
                 "The agent refused the image update. See the coordinator log.",
@@ -126,6 +131,7 @@ fn notice_code(result: &Result<(), SendError>, check: bool) -> &'static str {
         Err(SendError::Busy) => "busy",
         Err(SendError::NotConnected) => "offline",
         Err(SendError::Unsupported) => "unsupported",
+        Err(SendError::ChecksUnsupported) => "check_unsupported",
         Err(SendError::Timeout) => "timeout",
         Err(SendError::Failed(_)) => "failed",
     }
@@ -277,6 +283,7 @@ mod tests {
         ImagesView {
             online: true,
             supported: true,
+            checks_supported: true,
             images: vec![
                 ImageRow {
                     name: "macos-sequoia-xcode".into(),
@@ -437,6 +444,15 @@ mod tests {
         });
         assert!(html.contains("Image check sent."));
 
+        // agent from before check_only: Update still offered, Check now isn't
+        let html = page(ImagesView {
+            checks_supported: false,
+            ..sample()
+        });
+        assert!(html.contains("Update all now"));
+        assert!(!html.contains("/images/check"));
+        assert!(html.contains("Update the agent to use Check now"));
+
         // nothing to update: no header count
         let mut quiet = sample();
         quiet.images.retain(|i| !i.update_available);
@@ -459,6 +475,7 @@ mod tests {
             SendError::Busy,
             SendError::NotConnected,
             SendError::Unsupported,
+            SendError::ChecksUnsupported,
             SendError::Timeout,
             SendError::Failed("x".into()),
         ] {

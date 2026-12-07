@@ -49,6 +49,9 @@ pub enum SendError {
     NotConnected,
     /// The agent doesn't report `supports_image_updates` (older agent, or a backend without it)
     Unsupported,
+    /// Check now for an agent that doesn't report `supports_image_checks`: it predates check_only and would run the
+    /// check as a full update
+    ChecksUnsupported,
     /// The agent is already updating
     Busy,
     /// No ack in time
@@ -72,6 +75,9 @@ impl std::fmt::Display for SendError {
         match self {
             SendError::NotConnected => write!(f, "agent isn't connected"),
             SendError::Unsupported => write!(f, "agent can't update its images"),
+            SendError::ChecksUnsupported => {
+                write!(f, "agent can't check its images without updating them")
+            }
             SendError::Busy => write!(f, "agent is already updating its images"),
             SendError::Timeout => write!(f, "agent didn't answer in time"),
             SendError::Failed(e) => write!(f, "{e}"),
@@ -211,7 +217,7 @@ pub async fn send_update(
 }
 
 /// Asks the agent to check its images' source digests without pulling anything (Check now). Refuses like
-/// [`send_update`]. The check's result is kept as the agent's last check; what it found arrives in the agent's next
+/// [`send_update`], and also when the agent doesn't report `supports_image_checks`. The check's result is kept as the agent's last check; what it found arrives in the agent's next
 /// AgentStatus, on each image's digests and `update_available`.
 pub async fn send_check(
     registry: &AgentRegistry,
@@ -233,6 +239,10 @@ async fn send_command(
         .ok_or(SendError::NotConnected)?;
     if !images.supported {
         return Err(SendError::Unsupported);
+    }
+    // an agent from before check_only ignores it and would pull
+    if check_only && !images.checks_supported {
+        return Err(SendError::ChecksUnsupported);
     }
 
     let command_id = uuid::Uuid::new_v4().to_string();
@@ -368,7 +378,7 @@ mod tests {
     use crate::agent_registry::{AgentType, ImageUpdateReport};
     use crate::config::DatabaseConfig;
     use crate::db::Database;
-    use kuiper_agent_proto::{AgentMessage, CommandAck, ImageInfo, ImageUpdate};
+    use kuiper_agent_proto::{AgentMessage, AgentStatus, CommandAck, ImageInfo, ImageUpdate};
     use std::sync::Mutex;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -532,6 +542,15 @@ mod tests {
         registry: &AgentRegistry,
         supported: bool,
     ) -> mpsc::Receiver<CoordinatorMessage> {
+        agent_with(registry, supported, supported).await
+    }
+
+    /// [`agent`], for an agent that may update images but not check them (one from before check_only).
+    async fn agent_with(
+        registry: &AgentRegistry,
+        updates: bool,
+        checks: bool,
+    ) -> mpsc::Receiver<CoordinatorMessage> {
         let (tx, rx) = mpsc::channel(4);
         registry
             .register(
@@ -548,12 +567,16 @@ mod tests {
         registry
             .set_images(
                 "a1",
-                supported,
-                vec![ImageInfo {
-                    name: "macos-15".into(),
-                    source: "ghcr.io/cirruslabs/macos-sequoia-xcode:latest".into(),
+                &AgentStatus {
+                    supports_image_updates: updates,
+                    supports_image_checks: checks,
+                    images: vec![ImageInfo {
+                        name: "macos-15".into(),
+                        source: "ghcr.io/cirruslabs/macos-sequoia-xcode:latest".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
+                },
             )
             .await;
         rx
@@ -740,5 +763,23 @@ mod tests {
             Err(SendError::Unsupported)
         );
         assert!(rx.try_recv().is_err());
+
+        // agent that updates images but predates check_only: it would pull, so nothing is sent, and updates still go
+        let mut rx = agent_with(&registry, true, false).await;
+        assert_eq!(
+            send_check(&registry, "a1", vec![]).await,
+            Err(SendError::ChecksUnsupported)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            registry
+                .images("a1")
+                .await
+                .unwrap()
+                .pending_checks
+                .is_empty()
+        );
+        ack_next(registry.clone(), rx, true, "");
+        assert_eq!(send_update(&registry, "a1", vec![]).await, Ok(()));
     }
 }

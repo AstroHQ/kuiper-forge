@@ -551,13 +551,7 @@ impl AgentService for AgentServiceImpl {
         // before the fleet notify below, so the first scheduling pass already sees external usage
         self.agent_registry.set_capacity(&agent_id, capacity).await;
         if let Some(AgentPayload::Status(status)) = &first_msg.payload {
-            self.agent_registry
-                .set_images(
-                    &agent_id,
-                    status.supports_image_updates,
-                    status.images.clone(),
-                )
-                .await;
+            self.agent_registry.set_images(&agent_id, status).await;
         }
 
         // Notify fleet manager to check if runners need to be created
@@ -736,13 +730,7 @@ async fn handle_agent_message(
                     label_sets,
                 )
                 .await;
-            registry
-                .set_images(
-                    agent_id,
-                    status.supports_image_updates,
-                    status.images.clone(),
-                )
-                .await;
+            registry.set_images(agent_id, &status).await;
             let vm_names: Vec<String> = status.vms.iter().map(|vm| vm.name.clone()).collect();
             registry.settle_reservations(agent_id, &vm_names).await;
 

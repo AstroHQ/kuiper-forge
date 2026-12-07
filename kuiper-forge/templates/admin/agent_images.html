@@ -72,9 +72,13 @@
         <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/update">
             <button type="submit" class="btn">Update all now</button>
         </form>
+        {% if img.checks_supported %}
         <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/check">
             <button type="submit" class="btn" data-variant="outline" title="Ask the agent whether its images' sources have changed. Nothing is pulled.">Check now</button>
         </form>
+        {% else %}
+        <span class="muted" style="align-self: center">Update the agent to use Check now.</span>
+        {% endif %}
     </div>
     {% endif %}
 

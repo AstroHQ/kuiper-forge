@@ -6,7 +6,7 @@
 // Allow dead code for fields/methods that may be useful for future features
 
 use anyhow::{Result, anyhow};
-use kuiper_agent_proto::{AgentMessage, CoordinatorMessage, ImageInfo, ImageUpdate};
+use kuiper_agent_proto::{AgentMessage, AgentStatus, CoordinatorMessage, ImageInfo, ImageUpdate};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -202,6 +202,9 @@ pub struct ConnectedAgent {
 pub struct AgentImages {
     /// The agent can update its images on command. False for older agents and backends without it
     pub supported: bool,
+    /// The agent honors check_only (Check now). False for agents that predate it, which would run a check as a
+    /// full update
+    pub checks_supported: bool,
     /// Images its config names, from the last AgentStatus
     pub images: Vec<ImageInfo>,
     /// Result of the last image update it finished
@@ -868,11 +871,12 @@ impl AgentRegistry {
     }
 
     /// Keep the images and image-update support from an agent's latest status.
-    pub async fn set_images(&self, agent_id: &str, supported: bool, images: Vec<ImageInfo>) {
+    pub async fn set_images(&self, agent_id: &str, status: &AgentStatus) {
         if let Some(agent) = self.get(agent_id).await {
             let mut agent = agent.write().await;
-            agent.images.supported = supported;
-            agent.images.images = images;
+            agent.images.supported = status.supports_image_updates;
+            agent.images.checks_supported = status.supports_image_checks;
+            agent.images.images = status.images.clone();
         }
     }
 

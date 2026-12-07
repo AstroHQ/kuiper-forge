@@ -228,6 +228,8 @@ pub struct ImagesView {
     pub online: bool,
     /// The agent reports `supports_image_updates`
     pub supported: bool,
+    /// The agent reports `supports_image_checks`, so Check now is offered
+    pub checks_supported: bool,
     pub images: Vec<ImageRow>,
     pub last_result: Option<ImageResultView>,
     /// The agent's last finished Check now
