@@ -6,7 +6,7 @@
 // Allow dead code for fields/methods that may be useful for future features
 
 use anyhow::{Result, anyhow};
-use kuiper_agent_proto::{AgentMessage, CoordinatorMessage};
+use kuiper_agent_proto::{AgentMessage, CoordinatorMessage, ImageInfo, ImageUpdate};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +192,31 @@ pub struct ConnectedAgent {
 
     /// Marked unavailable by an admin (maintenance, image updates): no new runners, running ones finish
     pub unavailable: bool,
+
+    /// VM images as of the agent's last status, and its last image update result
+    pub images: AgentImages,
+}
+
+/// What an agent last said about its VM images (#47).
+#[derive(Debug, Clone, Default)]
+pub struct AgentImages {
+    /// The agent can update its images on command. False for older agents and backends without it
+    pub supported: bool,
+    /// Images its config names, from the last AgentStatus
+    pub images: Vec<ImageInfo>,
+    /// Result of the last image update it finished
+    pub last_result: Option<ImageUpdateReport>,
+}
+
+/// An agent's finished image update.
+#[derive(Debug, Clone)]
+pub struct ImageUpdateReport {
+    pub finished_at: chrono::DateTime<chrono::Utc>,
+    pub success: bool,
+    /// Why the update as a whole failed, empty when it didn't
+    pub error: String,
+    /// Per image results
+    pub images: Vec<ImageUpdate>,
 }
 
 impl ConnectedAgent {
@@ -226,6 +251,7 @@ impl ConnectedAgent {
             pending_commands: RwLock::new(HashMap::new()),
             last_seen: std::time::Instant::now(),
             unavailable: false,
+            images: AgentImages::default(),
         }
     }
 
@@ -808,16 +834,55 @@ impl AgentRegistry {
 
     /// Handle a response from an agent
     pub async fn handle_response(&self, agent_id: &str, command_id: &str, response: AgentMessage) {
-        if let Some(agent) = self.get(agent_id).await {
-            let agent = agent.read().await;
-            if !agent.complete_command(command_id, response).await {
-                warn!(
-                    agent_id = %agent_id,
-                    command_id = %command_id,
-                    "Received response for unknown command"
-                );
-            }
+        if self.get(agent_id).await.is_some()
+            && !self.try_complete(agent_id, command_id, response).await
+        {
+            warn!(
+                agent_id = %agent_id,
+                command_id = %command_id,
+                "Received response for unknown command"
+            );
         }
+    }
+
+    /// Hand a response to whoever is waiting on `command_id`. False when nobody is, e.g. a result that follows the
+    /// ack that already answered the command.
+    pub async fn try_complete(
+        &self,
+        agent_id: &str,
+        command_id: &str,
+        response: AgentMessage,
+    ) -> bool {
+        match self.get(agent_id).await {
+            Some(agent) => {
+                let agent = agent.read().await;
+                agent.complete_command(command_id, response).await
+            }
+            None => false,
+        }
+    }
+
+    /// Keep the images and image-update support from an agent's latest status.
+    pub async fn set_images(&self, agent_id: &str, supported: bool, images: Vec<ImageInfo>) {
+        if let Some(agent) = self.get(agent_id).await {
+            let mut agent = agent.write().await;
+            agent.images.supported = supported;
+            agent.images.images = images;
+        }
+    }
+
+    /// Keep the result of an image update the agent finished.
+    pub async fn record_image_result(&self, agent_id: &str, report: ImageUpdateReport) {
+        if let Some(agent) = self.get(agent_id).await {
+            agent.write().await.images.last_result = Some(report);
+        }
+    }
+
+    /// The agent's images, None when it isn't connected.
+    pub async fn images(&self, agent_id: &str) -> Option<AgentImages> {
+        let agent = self.get(agent_id).await?;
+        let images = agent.read().await.images.clone();
+        Some(images)
     }
 
     /// Update agent status from a periodic AgentStatus message.

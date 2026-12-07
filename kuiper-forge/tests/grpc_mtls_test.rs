@@ -40,6 +40,7 @@ struct TestFixture {
     server_addr: SocketAddr,
     auth_manager: Arc<kuiper_forge::auth::AuthManager>,
     agent_logs: Arc<kuiper_forge::agent_logs::AgentLogStore>,
+    agent_registry: Arc<kuiper_forge::agent_registry::AgentRegistry>,
     /// Channel for signaling server shutdown
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -183,6 +184,7 @@ impl TestFixture {
             server_addr,
             auth_manager,
             agent_logs,
+            agent_registry,
             shutdown_tx: Some(shutdown_tx),
         }
     }
@@ -819,4 +821,111 @@ async fn test_agent_version_reported_and_cleared() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let _stream = connect_with_version(channel, "").await;
     assert_eq!(stored_version().await, None);
+}
+
+/// Image updates over a real agent stream (#47): the coordinator keeps the images the agent reports, sends Update
+/// now, takes the agent's ack as the answer, and keeps the UpdateImagesResult that arrives when the pull is done.
+#[tokio::test]
+async fn test_image_update_over_agent_stream() {
+    use kuiper_agent_proto::{
+        CommandAck, CommandResult, CommandResultPayload, CoordinatorPayload, ImageInfo,
+        ImageUpdate, UpdateImagesResult,
+    };
+    use kuiper_forge::image_updates::{SendError, send_update};
+
+    install_crypto_provider();
+    let fixture = TestFixture::new(false).await;
+    let (agent_id, channel) = fixture.register_agent().await;
+    let registry = fixture.agent_registry.clone();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(AgentMessage {
+        payload: Some(AgentPayload::Status(AgentStatus {
+            available_slots: 1,
+            hostname: "test-host".to_string(),
+            agent_type: "tart".to_string(),
+            labels: vec!["self-hosted".to_string()],
+            max_vms: 1,
+            images: vec![ImageInfo {
+                name: "macos-15".to_string(),
+                source: "ghcr.io/cirruslabs/macos-sequoia-xcode:latest".to_string(),
+                ..Default::default()
+            }],
+            supports_image_updates: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut commands = AgentServiceClient::new(channel)
+        .agent_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // the first status alone is enough to know the agent's images
+    let images = registry.images(&agent_id).await.unwrap();
+    assert!(images.supported);
+    assert_eq!(images.images[0].name, "macos-15");
+
+    // the agent: ack the update, then report it finished with one image failed
+    let agent = tokio::spawn(async move {
+        let cmd = loop {
+            let msg = commands.message().await.unwrap().unwrap();
+            if let Some(CoordinatorPayload::UpdateImages(cmd)) = msg.payload {
+                break cmd;
+            }
+        };
+        tx.send(AgentMessage {
+            payload: Some(AgentPayload::Ack(CommandAck {
+                command_id: cmd.command_id.clone(),
+                accepted: true,
+                error: String::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentMessage {
+            payload: Some(AgentPayload::Result(CommandResult {
+                command_id: cmd.command_id.clone(),
+                success: true,
+                error: String::new(),
+                result: Some(CommandResultPayload::UpdateImages(UpdateImagesResult {
+                    images: vec![ImageUpdate {
+                        name: "macos-15".to_string(),
+                        success: false,
+                        error: "pull failed: unauthorized".to_string(),
+                    }],
+                })),
+            })),
+        })
+        .await
+        .unwrap();
+        (cmd, tx, commands)
+    });
+
+    assert_eq!(
+        send_update(&registry, &agent_id, vec!["macos-15".to_string()]).await,
+        Ok(())
+    );
+    let (cmd, _tx, _commands) = agent.await.unwrap();
+    assert_eq!(cmd.images, ["macos-15"]);
+
+    let mut last = None;
+    for _ in 0..50 {
+        last = registry.images(&agent_id).await.unwrap().last_result;
+        if last.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let last = last.expect("UpdateImagesResult wasn't recorded");
+    assert!(last.success);
+    assert_eq!(last.images[0].error, "pull failed: unauthorized");
+
+    // an agent that isn't connected
+    assert_eq!(
+        send_update(&registry, "tart-nobody", vec![]).await,
+        Err(SendError::NotConnected)
+    );
 }

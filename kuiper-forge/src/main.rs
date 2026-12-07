@@ -28,6 +28,7 @@ use kuiper_forge::fleet;
 use kuiper_forge::forge::{self, Forge, ForgeRegistry};
 use kuiper_forge::forgejo;
 use kuiper_forge::github;
+use kuiper_forge::image_updates::{self, ImageScheduleStore};
 use kuiper_forge::management::{self, ManagementClient};
 use kuiper_forge::metrics::MetricsStore;
 use kuiper_forge::pending_jobs;
@@ -332,6 +333,12 @@ async fn serve(
     // Initialize persistent runner state for crash recovery (using shared database)
     let runner_state = Arc::new(runner_state::RunnerStateStore::new(db.pool()));
     let agent_failures = Arc::new(AgentFailureStore::new(db.pool()));
+    // image update schedules set on the agent pages; agents get their scheduled update from here (#47)
+    let image_schedules = Arc::new(ImageScheduleStore::new(db.pool()));
+    tokio::spawn(image_updates::run_scheduler(
+        image_schedules.clone(),
+        agent_registry.clone(),
+    ));
     let agent_logs = Arc::new(AgentLogStore::new(db.pool()));
     let metrics = Arc::new(MetricsStore::new(db.pool()));
     runner_state.load_and_log().await;
@@ -462,6 +469,7 @@ async fn serve(
             pending_jobs: pending_job_store.clone(),
             agent_failures: agent_failures.clone(),
             agent_updates,
+            image_schedules: image_schedules.clone(),
             agent_logs: agent_logs.clone(),
             metrics: metrics.clone(),
             server_trust: server_trust.clone(),

@@ -22,6 +22,7 @@ pub mod fleet;
 pub mod forge;
 pub mod forgejo;
 pub mod github;
+pub mod image_updates;
 pub mod management;
 pub mod metrics;
 pub mod pending_jobs;
