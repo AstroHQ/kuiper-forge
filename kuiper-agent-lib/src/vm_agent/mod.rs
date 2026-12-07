@@ -36,6 +36,15 @@ use crate::{AgentCertStore, AgentConfig, LogCapture};
 pub type BackendError = Box<dyn std::error::Error + Send + Sync>;
 pub type BackendResult<T> = std::result::Result<T, BackendError>;
 
+/// How a successful [`VmBackend::update_image`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageUpdateOutcome {
+    /// A newer image was pulled (and, for a local image, rebuilt)
+    Updated,
+    /// The image's source hadn't changed, so nothing was pulled
+    AlreadyCurrent,
+}
+
 /// One kind of VM host: Proxmox, tart, libvirt, ...
 #[async_trait]
 pub trait VmBackend: Send + Sync + 'static {
@@ -108,10 +117,15 @@ pub trait VmBackend: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Refresh `image` (one of [`Self::images`] with a source) from its source. [`VmAgent`] runs one update at a
-    /// time.
-    async fn update_image(&self, image: &str) -> BackendResult<()> {
+    /// Refresh `image` (one of [`Self::images`] with a source) from its source, or leave it when its source hasn't
+    /// changed. [`VmAgent`] runs one update (or check) at a time.
+    async fn update_image(&self, image: &str) -> BackendResult<ImageUpdateOutcome> {
         Err(format!("This agent can't update image '{image}'").into())
+    }
+
+    /// Look up whether `image`'s source has changed, without pulling it. The result shows in [`Self::images`].
+    async fn check_image(&self, image: &str) -> BackendResult<()> {
+        Err(format!("This agent can't check image '{image}' for updates").into())
     }
 }
 
@@ -688,8 +702,13 @@ impl<B: VmBackend> VmAgent<B> {
         Ok(UpdatingImages(self.updating_images.clone()))
     }
 
-    /// Update the command's images one at a time and report how each went.
+    /// Update (or, for `check_only`, check) the command's images one at a time and report how each went.
     async fn handle_update_images(&self, cmd: UpdateImagesCommand, events: EventSender) {
+        let action = if cmd.check_only {
+            "Checking"
+        } else {
+            "Updating"
+        };
         let known = self.backend.images().await;
         let names = if cmd.images.is_empty() {
             known
@@ -708,23 +727,36 @@ impl<B: VmBackend> VmAgent<B> {
                 Some(image) if image.source.is_empty() => {
                     Err(format!("Image '{name}' has no source to update from"))
                 }
+                Some(_) if cmd.check_only => {
+                    info!("Checking image {} for updates", name);
+                    self.backend
+                        .check_image(&name)
+                        .await
+                        .map(|()| None)
+                        .map_err(|e| e.to_string())
+                }
                 Some(_) => {
                     info!("Updating image {}", name);
                     self.backend
                         .update_image(&name)
                         .await
+                        .map(Some)
                         .map_err(|e| e.to_string())
                 }
             };
             match &result {
-                Ok(()) => info!("Image {} updated", name),
-                Err(e) => warn!("Updating image {} failed: {}", name, e),
+                Ok(None) => info!("Image {} checked", name),
+                Ok(Some(ImageUpdateOutcome::Updated)) => info!("Image {} updated", name),
+                Ok(Some(ImageUpdateOutcome::AlreadyCurrent)) => {
+                    info!("Image {} is already current", name)
+                }
+                Err(e) => warn!("{} image {} failed: {}", action, name, e),
             }
             updates.push(ImageUpdate {
                 name,
                 success: result.is_ok(),
+                skipped: matches!(result, Ok(Some(ImageUpdateOutcome::AlreadyCurrent))),
                 error: result.err().unwrap_or_default(),
-                skipped: false,
             });
         }
 
@@ -953,10 +985,11 @@ mod tests {
     }
 
     /// A backend with images "oci" (an OCI ref), "local" (with a source) and "plain" (no source). Updates wait for
-    /// `updates` to hand out a permit; updating "local" fails.
+    /// `updates` to hand out a permit; updating "local" fails, and "oci" is already current. Checking "local" fails.
     struct ImageBackend {
         updates: Semaphore,
         updated: std::sync::Mutex<Vec<String>>,
+        checked: std::sync::Mutex<Vec<String>>,
     }
 
     impl ImageBackend {
@@ -964,6 +997,7 @@ mod tests {
             Arc::new(Self {
                 updates: Semaphore::new(permits),
                 updated: std::sync::Mutex::new(Vec::new()),
+                checked: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -1023,11 +1057,19 @@ mod tests {
                 image("plain", ""),
             ]
         }
-        async fn update_image(&self, image: &str) -> BackendResult<()> {
+        async fn update_image(&self, image: &str) -> BackendResult<ImageUpdateOutcome> {
             self.updates.acquire().await.unwrap().forget();
             self.updated.lock().unwrap().push(image.to_string());
+            match image {
+                "local" => Err("pull failed: no such tag".into()),
+                "oci" => Ok(ImageUpdateOutcome::AlreadyCurrent),
+                _ => Ok(ImageUpdateOutcome::Updated),
+            }
+        }
+        async fn check_image(&self, image: &str) -> BackendResult<()> {
+            self.checked.lock().unwrap().push(image.to_string());
             if image == "local" {
-                return Err("pull failed: no such tag".into());
+                return Err("registry unreachable".into());
             }
             Ok(())
         }
@@ -1063,6 +1105,14 @@ mod tests {
             command_id: id.into(),
             images: images.iter().map(|i| i.to_string()).collect(),
             check_only: false,
+        })
+    }
+
+    fn check_images(id: &str, images: &[&str]) -> runtime::RunnerCommand {
+        runtime::RunnerCommand::UpdateImages(UpdateImagesCommand {
+            command_id: id.into(),
+            images: images.iter().map(|i| i.to_string()).collect(),
+            check_only: true,
         })
     }
 
@@ -1184,6 +1234,43 @@ mod tests {
         let ack = next_ack(&mut rx).await;
         assert!(!ack.accepted);
         assert!(ack.error.contains("can't update images"), "{}", ack.error);
+    }
+
+    #[tokio::test]
+    async fn test_update_images_reports_already_current_images_as_skipped() {
+        let backend = ImageBackend::new(10);
+        let (commands, mut rx) = serve_fake(test_agent(backend.clone()));
+
+        commands.send(update_images("u1", &["oci"])).await.unwrap();
+        assert!(next_ack(&mut rx).await.accepted);
+        let (result, images) = next_result(&mut rx).await;
+        assert!(result.success, "{result:?}");
+        assert!(images.images[0].success);
+        assert!(images.images[0].skipped, "{:?}", images.images[0]);
+    }
+
+    #[tokio::test]
+    async fn test_check_only_checks_without_updating() {
+        let backend = ImageBackend::new(10);
+        let (commands, mut rx) = serve_fake(test_agent(backend.clone()));
+
+        commands.send(check_images("c1", &[])).await.unwrap();
+        assert!(next_ack(&mut rx).await.accepted);
+        let (result, images) = next_result(&mut rx).await;
+        // every image with a source is checked, and nothing is pulled
+        assert_eq!(*backend.checked.lock().unwrap(), ["oci", "local"]);
+        assert!(backend.updated.lock().unwrap().is_empty());
+        let outcome: Vec<_> = images
+            .images
+            .iter()
+            .map(|i| (i.name.as_str(), i.success, i.skipped))
+            .collect();
+        assert_eq!(outcome, [("oci", true, false), ("local", false, false)]);
+        assert!(
+            result.error.contains("local: registry unreachable"),
+            "{}",
+            result.error
+        );
     }
 
     #[tokio::test]
