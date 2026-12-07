@@ -87,18 +87,38 @@ defmodule KuiperCoordinator.ImageUpdates do
   as not run rather than failed.
   """
   def send_update(agent_id, names \\ []) do
+    case send_command(agent_id, names, false) do
+      {:ok, _command_id} -> :ok
+      error -> error
+    end
+  end
+
+  @doc """
+  Asks the agent to check its images' digests without pulling anything (UpdateImagesCommand with
+  check_only). Refuses like `send_update/2`; on an accepted ack returns `{:ok, command_id}`, so
+  the caller can tell the check's UpdateImagesResult from an update's. What the check finds
+  arrives in the agent's next AgentStatus (ImageInfo.update_available and the digests).
+  """
+  def send_check(agent_id, names \\ []), do: send_command(agent_id, names, true)
+
+  defp send_command(agent_id, names, check_only) do
     case AgentRegistry.lookup(agent_id) do
       nil ->
         {:error, :not_connected}
 
       %{status: %AgentStatus{supports_image_updates: true}} ->
         command_id = Ecto.UUID.generate()
-        cmd = %UpdateImagesCommand{command_id: command_id, images: names}
-        Logger.info("image update sent to #{agent_id} (#{describe(names)})")
+        cmd = %UpdateImagesCommand{command_id: command_id, images: names, check_only: check_only}
+        verb = if check_only, do: "check", else: "update"
+        Logger.info("image #{verb} sent to #{agent_id} (#{describe(names)})")
 
         agent_id
         |> AgentRegistry.send_command(command_id, {:update_images, cmd}, @ack_timeout)
         |> reply()
+        |> case do
+          :ok -> {:ok, command_id}
+          error -> error
+        end
 
       _ ->
         {:error, :unsupported}

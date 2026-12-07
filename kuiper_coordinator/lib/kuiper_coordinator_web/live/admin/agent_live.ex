@@ -3,7 +3,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   Agent detail (parity UI4): registration, live limits, label split, this agent's runners,
   revoke, and the availability switch (#40: DB first, then scheduling via PubSub; running
   runners finish), its last 25 failures (#33) and its last 7 days of runs (#67, the
-  metrics page's numbers), and its VM images with Update buttons and an update schedule (#47).
+  metrics page's numbers), and its VM images with Update buttons and an update schedule (#47), and each image's digest check
+  (Update available / Up to date / Not checked) with a Check now button.
   Unknown agents are a 404.
   """
   use KuiperCoordinatorWeb, :live_view
@@ -23,7 +24,11 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       :timer.send_interval(@refresh_ms, :refresh)
     end
 
-    {:ok, socket |> assign(agent_id: agent_id) |> load() |> assign_schedule()}
+    {:ok,
+     socket
+     |> assign(agent_id: agent_id, checks: MapSet.new())
+     |> load()
+     |> assign_schedule()}
   end
 
   defp assign_schedule(socket, changeset \\ nil) do
@@ -67,7 +72,12 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
         {:agent_event, id, {:result, %CommandResult{result: {:update_images, r}} = result}},
         %{assigns: %{agent_id: id}} = socket
       ) do
-    {:noreply, socket |> put_flash(update_flash(result, r)) |> load()}
+    if MapSet.member?(socket.assigns.checks, result.command_id) do
+      checks = MapSet.delete(socket.assigns.checks, result.command_id)
+      {:noreply, socket |> assign(checks: checks) |> put_flash(check_flash(result, r)) |> load()}
+    else
+      {:noreply, socket |> put_flash(update_flash(result, r)) |> load()}
+    end
   end
 
   def handle_info({:agent_event, _, _}, socket), do: {:noreply, socket}
@@ -92,6 +102,24 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
         :ok -> put_flash(socket, :info, "Image update sent")
         {:error, :busy} -> put_flash(socket, :error, "The agent is already updating its images")
         {:error, reason} -> put_flash(socket, :error, "Image update not sent: #{reason(reason)}")
+      end
+
+    {:noreply, load(socket)}
+  end
+
+  def handle_event("check_images", _params, socket) do
+    socket =
+      case ImageUpdates.send_check(socket.assigns.agent_id) do
+        {:ok, command_id} ->
+          socket
+          |> update(:checks, &MapSet.put(&1, command_id))
+          |> put_flash(:info, "Image check sent")
+
+        {:error, :busy} ->
+          put_flash(socket, :error, "The agent is already updating its images")
+
+        {:error, reason} ->
+          put_flash(socket, :error, "Image check not sent: #{reason(reason)}")
       end
 
     {:noreply, load(socket)}
@@ -134,16 +162,87 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
 
   defp update_flash(_, %{images: images}) do
     failed = for i <- images, !i.success, do: "#{i.name}: #{i.error}"
-    updated = for i <- images, i.success, do: i.name
+    updated = for i <- images, i.success and !i.skipped, do: i.name
+    current = for i <- images, i.success and i.skipped, do: i.name
 
-    case failed do
-      [] ->
-        {:info,
-         "Images updated: #{if updated == [], do: "nothing to update", else: Enum.join(updated, ", ")}"}
-
-      _ ->
+    cond do
+      failed != [] ->
         {:error, "Image update failed for " <> Enum.join(failed, "; ")}
+
+      updated == [] and current != [] ->
+        {:info, "All images already current: #{Enum.join(current, ", ")}"}
+
+      updated == [] ->
+        {:info, "Images updated: nothing to update"}
+
+      current == [] ->
+        {:info, "Images updated: #{Enum.join(updated, ", ")}"}
+
+      true ->
+        {:info,
+         "Images updated: #{Enum.join(updated, ", ")}; already current: #{Enum.join(current, ", ")}"}
     end
+  end
+
+  defp check_flash(%CommandResult{success: false, error: error}, _),
+    do: {:error, "Image check failed: #{error}"}
+
+  defp check_flash(_, %{images: images}) do
+    case for(i <- images, !i.success, do: "#{i.name}: #{i.error}") do
+      [] -> {:info, "Image check done"}
+      failed -> {:error, "Image check failed for " <> Enum.join(failed, "; ")}
+    end
+  end
+
+  # "sha256:0123456789abcdef..." -> "0123456789ab"
+  defp short_digest(""), do: "-"
+
+  defp short_digest(digest),
+    do: digest |> String.split(":", parts: 2) |> List.last() |> String.slice(0, 12)
+
+  defp updates_available(images),
+    do: Enum.count(images, &(&1.source != "" and &1.update_available))
+
+  defp check_badge(assigns) do
+    ~H"""
+    <span :if={@image.source == ""} class="opacity-60">-</span>
+    <div :if={@image.source != ""} class="flex flex-col gap-0.5">
+      <span>
+        <span :if={@image.check_error != ""} class="badge badge-error badge-sm">Check failed</span>
+        <span
+          :if={@image.check_error == "" and @image.update_available}
+          class="badge badge-warning badge-sm"
+        >
+          Update available
+        </span>
+        <span
+          :if={@image.check_error == "" and !@image.update_available and @image.checked_at > 0}
+          class="badge badge-success badge-sm badge-outline"
+        >
+          Up to date
+        </span>
+        <span
+          :if={@image.check_error == "" and !@image.update_available and @image.checked_at == 0}
+          class="badge badge-ghost badge-sm"
+        >
+          Not checked
+        </span>
+      </span>
+      <span
+        :if={@image.current_digest != "" or @image.latest_digest != ""}
+        class="font-mono text-xs opacity-70"
+        title={"current #{@image.current_digest}\nlatest #{@image.latest_digest}"}
+      >
+        {short_digest(@image.current_digest)}<span :if={@image.update_available}> &rarr; {short_digest(
+          @image.latest_digest
+        )}</span>
+      </span>
+      <span :if={@image.check_error != ""} class="text-xs text-error">{@image.check_error}</span>
+      <span :if={@image.checked_at > 0} class="text-xs opacity-60">
+        checked {updated_at(@image.checked_at)}
+      </span>
+    </div>
+    """
   end
 
   defp put_flash(socket, {kind, msg}), do: put_flash(socket, kind, msg)
@@ -292,10 +391,26 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
         <div class="card-body">
           <h2 class="card-title">
             Images
+            <span
+              :if={updates_available(@images) > 0}
+              id="images-available"
+              class="badge badge-warning badge-sm"
+            >
+              {updates_available(@images)} update{if updates_available(@images) > 1, do: "s"} available
+            </span>
+            <button
+              :if={@images_supported? and Enum.any?(@images, &(&1.source != ""))}
+              id="check-images"
+              class="btn btn-sm ml-auto"
+              phx-click="check_images"
+              title="Ask the agent whether its images' sources have changed. Nothing is pulled."
+            >
+              Check now
+            </button>
             <button
               :if={@images_supported? and Enum.any?(@images, &(&1.source != ""))}
               id="update-images-all"
-              class="btn btn-sm btn-primary ml-auto"
+              class="btn btn-sm btn-primary"
               phx-click="update_images"
               data-confirm="Pull every updatable image on this agent now? Running VMs aren't touched."
             >
@@ -312,13 +427,14 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
           <table :if={@images != []} class="table table-sm" id="image-list">
             <thead>
               <tr>
-                <th>Image</th><th>Source</th><th>Updated</th><th>State</th><th></th>
+                <th>Image</th><th>Source</th><th>Version</th><th>Updated</th><th>State</th><th></th>
               </tr>
             </thead>
             <tbody>
               <tr :for={i <- @images} id={"image-#{i.name}"}>
                 <td>{i.name}</td>
                 <td class="font-mono text-xs">{if i.source == "", do: "-", else: i.source}</td>
+                <td><.check_badge image={i} /></td>
                 <td>{updated_at(i.updated_at)}</td>
                 <td>
                   <.state_badge image={i} />

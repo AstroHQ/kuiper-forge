@@ -463,6 +463,147 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       assert render(view) =~ "macos-14: pull failed"
     end
 
+    @digest_images [
+      %ImageInfo{
+        name: "macos-15",
+        source: "ghcr.io/astro/macos:15",
+        current_digest: "sha256:1111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        latest_digest: "sha256:2222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        update_available: true,
+        checked_at: 1_796_000_000
+      },
+      %ImageInfo{
+        name: "macos-14",
+        source: "ghcr.io/astro/macos:14",
+        current_digest: "sha256:3333333333cccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        latest_digest: "sha256:3333333333cccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        checked_at: 1_796_000_000
+      },
+      %ImageInfo{name: "macos-13", source: "ghcr.io/astro/macos:13"},
+      %ImageInfo{
+        name: "macos-12",
+        source: "ghcr.io/astro/macos:12",
+        checked_at: 1_796_000_000,
+        check_error: "registry unreachable"
+      },
+      %ImageInfo{name: "local-dev"}
+    ]
+
+    test "digest check: shows Update available / Up to date / Not checked with short digests",
+         %{conn: conn} do
+      agent!("agent_dig")
+
+      image_agent!("agent_dig", %AgentStatus{
+        hostname: "agent_dig",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_dig")
+
+      row = fn name -> view |> element("#image-#{name}") |> render() end
+
+      assert row.("macos-15") =~ "Update available"
+      # 12-character digests, current -> latest; the full ones are in the hover title
+      assert row.("macos-15") =~ ~r/>\s*1111111111aa<span> → 2222222222bb</
+      assert row.("macos-14") =~ "Up to date"
+      assert row.("macos-14") =~ ~r/>\s*3333333333cc\s*</
+      refute row.("macos-14") =~ "→"
+      assert row.("macos-13") =~ "Not checked"
+      assert row.("macos-12") =~ "Check failed"
+      assert row.("macos-12") =~ "registry unreachable"
+      # an image without a source has nothing to check
+      refute row.("local-dev") =~ "Not checked"
+      assert view |> element("#images") |> render() =~ "1 update available"
+    end
+
+    test "Check now sends a check_only command and its result says what it found",
+         %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_chk")
+
+      image_agent!("agent_chk", %AgentStatus{
+        hostname: "agent_chk",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_chk")
+
+      assert view |> element("#check-images") |> render_click() =~ "Image check sent"
+
+      assert_receive {:command,
+                      {:update_images,
+                       %UpdateImagesCommand{command_id: cid, images: [], check_only: true}}}
+
+      send(
+        view.pid,
+        {:agent_event, "agent_chk",
+         {:result,
+          %CommandResult{
+            command_id: cid,
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true}
+                 ]
+               }}
+          }}}
+      )
+
+      html = render(view)
+      assert html =~ "Image check done"
+      refute html =~ "Images updated"
+    end
+
+    test "an update result shows skipped images as already current", %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_skip")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_skip")
+
+      send(
+        view.pid,
+        {:agent_event, "agent_skip",
+         {:result,
+          %CommandResult{
+            command_id: "c2",
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true, skipped: true}
+                 ]
+               }}
+          }}}
+      )
+
+      html = render(view)
+      assert html =~ "Images updated: macos-15"
+      assert html =~ "already current: macos-14"
+
+      send(
+        view.pid,
+        {:agent_event, "agent_skip",
+         {:result,
+          %CommandResult{
+            command_id: "c3",
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [%ImageUpdate{name: "macos-14", success: true, skipped: true}]
+               }}
+          }}}
+      )
+
+      assert render(view) =~ "All images already current: macos-14"
+    end
+
     test "an agent without image-update support says so and has no buttons", %{conn: conn} do
       agent!("agent_old")
       image_agent!("agent_old", %AgentStatus{hostname: "agent_old"})
