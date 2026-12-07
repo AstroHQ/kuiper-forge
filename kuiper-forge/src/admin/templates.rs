@@ -219,6 +219,54 @@ pub struct AgentDetailTemplate {
     pub performance: Option<AgentPerformance>,
     /// Active tab for the shared agent header
     pub tab: &'static str,
+    /// The Images card, None for revoked agents
+    pub images: Option<ImagesView>,
+}
+
+/// The agent page's Images card (#47)
+pub struct ImagesView {
+    pub online: bool,
+    /// The agent reports `supports_image_updates`
+    pub supported: bool,
+    pub images: Vec<ImageRow>,
+    pub last_result: Option<ImageResultView>,
+    pub schedule: ImageScheduleView,
+    /// Result of the action that redirected here
+    pub notice: Option<ImagesNotice>,
+}
+
+/// One image the agent's config names
+pub struct ImageRow {
+    pub name: String,
+    /// OCI ref it updates from, empty when it can't be updated
+    pub source: String,
+    pub updating: bool,
+    /// Last successful update by this agent
+    pub updated_at: Option<DateTime<Utc>>,
+    pub last_error: String,
+}
+
+/// The agent's last finished image update
+pub struct ImageResultView {
+    pub finished_at: DateTime<Utc>,
+    /// The update and every image in it succeeded
+    pub success: bool,
+    pub error: String,
+    pub images: Vec<kuiper_agent_proto::ImageUpdate>,
+}
+
+/// The agent's image update schedule, defaults when it has none
+pub struct ImageScheduleView {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+}
+
+/// Message shown after Update now or saving the schedule
+pub struct ImagesNotice {
+    pub text: &'static str,
+    pub error: bool,
 }
 
 /// Just what the shared agent header needs

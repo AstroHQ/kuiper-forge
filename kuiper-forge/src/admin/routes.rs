@@ -9,14 +9,16 @@ use crate::admin::templates::{
     FailureSummary, LimitView, LoginTemplate, PendingJobSummary, RunnerSummary, TokenSummary,
     split_labels,
 };
-use crate::admin::{agent_log_routes, api_token_routes, error_routes, metrics_routes, user_routes};
+use crate::admin::{
+    agent_log_routes, api_token_routes, error_routes, image_routes, metrics_routes, user_routes,
+};
 use crate::agent_failures::FailureKind;
 use crate::agent_registry::AgentInfo;
 use crate::forge::JobKey;
 use askama::Template;
 use axum::{
     Form, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -45,6 +47,14 @@ pub fn admin_router(state: Arc<AdminState>) -> Router {
         .route("/agents/{agent_id}/revoke", post(agent_revoke))
         .route("/agents/{agent_id}/availability", post(agent_availability))
         .route("/agents/{agent_id}/logs", get(agent_log_routes::agent_logs))
+        .route(
+            "/agents/{agent_id}/images/update",
+            post(image_routes::update_images),
+        )
+        .route(
+            "/agents/{agent_id}/images/schedule",
+            post(image_routes::save_schedule),
+        )
         .route("/users", get(user_routes::users_page))
         .route("/users/create", post(user_routes::user_create))
         .route("/users/password", post(user_routes::user_set_password))
@@ -419,11 +429,18 @@ async fn token_delete(
     Redirect::to("/admin/dashboard#register").into_response()
 }
 
+/// Agent page query: `images` is the notice code the image actions redirect back with.
+#[derive(Deserialize)]
+pub struct AgentDetailQuery {
+    images: Option<String>,
+}
+
 /// Agent detail handler.
 async fn agent_detail(
     State(state): State<Arc<AdminState>>,
     jar: CookieJar,
     Path(agent_id): Path<String>,
+    Query(query): Query<AgentDetailQuery>,
 ) -> Response {
     let session = match check_auth(&state, &jar).await {
         Some(s) => s,
@@ -516,6 +533,11 @@ async fn agent_detail(
         .collect();
 
     let performance = metrics_routes::agent_performance(&state, &agent_id).await;
+    let images = if agent_summary.revoked {
+        None
+    } else {
+        Some(image_routes::images_view(&state, &agent_id, query.images.as_deref()).await)
+    };
 
     let template = AgentDetailTemplate {
         base,
@@ -524,6 +546,7 @@ async fn agent_detail(
         failures,
         performance,
         tab: "overview",
+        images,
     };
 
     Html(

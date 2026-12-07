@@ -1,0 +1,95 @@
+{#- Images card on the agent page (#47): what the agent's config names, Update now, and the schedule -#}
+{% if let Some(img) = images %}
+<div class="card" id="images">
+    <header>
+        <h2>Images</h2>
+        <p>The agent refreshes the images its own config names, from their OCI source. Running VMs keep the image they started with.</p>
+    </header>
+    <section>
+    {% if let Some(n) = img.notice %}
+    <div class="alert"{% if n.error %} data-variant="destructive"{% endif %}><h2>{{ n.text }}</h2></div>
+    {% endif %}
+
+    {% if !img.online %}
+    <p class="empty-text">The agent isn't connected, so its images aren't known. A scheduled update runs once it reconnects.</p>
+    {% else if !img.supported %}
+    <p class="empty-text">This agent version can't update its images. Update the agent to manage them here.</p>
+    {% else if img.images.is_empty() %}
+    <p class="empty-text">The agent reported no images.</p>
+    {% else %}
+    <table class="table">
+        <thead>
+            <tr>
+                <th>Image</th>
+                <th>Source</th>
+                <th>Updated</th>
+                <th>State</th>
+                <th></th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for i in img.images %}
+            <tr>
+                <td>{{ i.name }}</td>
+                <td>{% if i.source.is_empty() %}<span class="muted">local only, not updatable</span>{% else %}<code>{{ i.source }}</code>{% endif %}</td>
+                <td class="nowrap">{% if let Some(t) = i.updated_at %}{% call m::ts(t) %}{% endcall %}{% else %}<span class="muted">not since the agent started</span>{% endif %}</td>
+                <td>
+                    {% if i.updating %}
+                    <span class="badge" data-variant="outline" data-status="warn">Updating</span>
+                    {% else if !i.last_error.is_empty() %}
+                    <span class="badge" data-variant="outline" data-status="bad">Failed</span>
+                    <div><code class="failure-message">{{ i.last_error }}</code></div>
+                    {% else %}
+                    <span class="badge" data-variant="outline" data-status="ok">Idle</span>
+                    {% endif %}
+                </td>
+                <td>
+                    {% if !i.source.is_empty() %}
+                    <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/update">
+                        <input type="hidden" name="image" value="{{ i.name }}">
+                        <button type="submit" class="btn" data-variant="outline" data-size="sm">Update</button>
+                    </form>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    <div class="btn-group" style="margin-top: 12px">
+        <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/update">
+            <button type="submit" class="btn">Update all now</button>
+        </form>
+    </div>
+    {% endif %}
+
+    {% if let Some(r) = img.last_result %}
+    <div class="detail-grid" style="margin-top: 20px">
+        <div class="detail-label">Last update</div>
+        <div>
+            {% if r.success %}
+            <span class="badge" data-variant="outline" data-status="ok">Succeeded</span>
+            {% else %}
+            <span class="badge" data-variant="outline" data-status="bad">Failed</span>
+            {% endif %}
+            finished {% call m::ts(r.finished_at) %}{% endcall %}
+            {% if !r.error.is_empty() %}<div><code class="failure-message">{{ r.error }}</code></div>{% endif %}
+            {% for u in r.images %}
+            <div class="muted">{{ u.name }}: {% if u.success %}updated{% else %}{{ u.error }}{% endif %}</div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    <h3 style="margin-top: 20px">Schedule</h3>
+    <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/schedule" class="schedule-form">
+        <label><input type="checkbox" name="enabled" value="on"{% if img.schedule.enabled %} checked{% endif %}> Update all images every</label>
+        <input type="number" name="interval_hours" min="1" max="720" value="{{ img.schedule.interval_hours }}" class="input" style="width: 6rem"> hours
+        <button type="submit" class="btn" data-variant="outline">Save schedule</button>
+    </form>
+    <div class="muted">
+        {% if let Some(next) = img.schedule.next_run_at %}Next run {% call m::ts(next) %}{% endcall %}.{% else %}Off.{% endif %}
+        {% if let Some(last) = img.schedule.last_run_at %} Last run {% call m::ts(last) %}{% endcall %}.{% endif %}
+    </div>
+    </section>
+</div>
+{% endif %}

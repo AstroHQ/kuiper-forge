@@ -17,9 +17,10 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HttpBuilder;
 use kuiper_agent_proto::{
-    AgentMessage, AgentPayload, AgentService, AgentServiceServer, CoordinatorMessage,
-    CoordinatorPayload, LogBatch, Ping, RegisterRequest, RegisterResponse, RegistrationService,
-    RegistrationServiceServer, RunnerEvent, RunnerEventType, UploadLogsResponse,
+    AgentMessage, AgentPayload, AgentService, AgentServiceServer, CommandResultPayload,
+    CoordinatorMessage, CoordinatorPayload, LogBatch, Ping, RegisterRequest, RegisterResponse,
+    RegistrationService, RegistrationServiceServer, RunnerEvent, RunnerEventType,
+    UploadLogsResponse,
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -39,7 +40,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::admin::AdminState;
 use crate::agent_logs::{self, AgentLogStore};
-use crate::agent_registry::{AgentCapacity, AgentRegistry, AgentType};
+use crate::agent_registry::{AgentCapacity, AgentRegistry, AgentType, ImageUpdateReport};
 use crate::auth::AuthManager;
 use crate::config::{TlsConfig, WebhookConfig};
 use crate::fleet::FleetNotifier;
@@ -549,6 +550,15 @@ impl AgentService for AgentServiceImpl {
 
         // before the fleet notify below, so the first scheduling pass already sees external usage
         self.agent_registry.set_capacity(&agent_id, capacity).await;
+        if let Some(AgentPayload::Status(status)) = &first_msg.payload {
+            self.agent_registry
+                .set_images(
+                    &agent_id,
+                    status.supports_image_updates,
+                    status.images.clone(),
+                )
+                .await;
+        }
 
         // Notify fleet manager to check if runners need to be created
         // If agent has VMs, also send recovery info to match against persisted runners
@@ -726,6 +736,13 @@ async fn handle_agent_message(
                     label_sets,
                 )
                 .await;
+            registry
+                .set_images(
+                    agent_id,
+                    status.supports_image_updates,
+                    status.images.clone(),
+                )
+                .await;
             let vm_names: Vec<String> = status.vms.iter().map(|vm| vm.name.clone()).collect();
             registry.settle_reservations(agent_id, &vm_names).await;
 
@@ -825,6 +842,38 @@ async fn handle_agent_message(
                 success = success,
                 "Command result received"
             );
+            // an image update reports when it finishes, long after the ack answered the command
+            if let Some(CommandResultPayload::UpdateImages(images)) = &result.result {
+                info!(
+                    agent_id = %agent_id,
+                    command_id = %command_id,
+                    success = success,
+                    error = %result.error,
+                    failed = images.images.iter().filter(|i| !i.success).count(),
+                    "Image update finished"
+                );
+                registry
+                    .record_image_result(
+                        agent_id,
+                        ImageUpdateReport {
+                            finished_at: chrono::Utc::now(),
+                            success,
+                            error: result.error.clone(),
+                            images: images.images.clone(),
+                        },
+                    )
+                    .await;
+                registry
+                    .try_complete(
+                        agent_id,
+                        &command_id,
+                        AgentMessage {
+                            payload: Some(AgentPayload::Result(result)),
+                        },
+                    )
+                    .await;
+                return;
+            }
             registry
                 .handle_response(
                     agent_id,

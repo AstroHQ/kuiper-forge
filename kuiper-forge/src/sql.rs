@@ -466,3 +466,39 @@ pub const DELETE_AGENT_LOGS_BEFORE: &str =
 #[cfg(feature = "postgres")]
 pub const DELETE_AGENT_LOGS_BEFORE: &str =
     "DELETE FROM agent_logs WHERE agent_id = $1 AND (ts < $2 OR (ts = $3 AND seq <= $4))";
+
+// agent_image_schedules (#47)
+
+#[cfg(feature = "sqlite")]
+pub const SELECT_IMAGE_SCHEDULE: &str = "SELECT agent_id, enabled, interval_hours, last_run_at, next_run_at FROM agent_image_schedules WHERE agent_id = ?";
+
+#[cfg(feature = "postgres")]
+pub const SELECT_IMAGE_SCHEDULE: &str = "SELECT agent_id, enabled, interval_hours, last_run_at, next_run_at FROM agent_image_schedules WHERE agent_id = $1";
+
+#[cfg(feature = "sqlite")]
+pub const UPSERT_IMAGE_SCHEDULE: &str = r#"
+    INSERT INTO agent_image_schedules (agent_id, enabled, interval_hours, last_run_at, next_run_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id) DO UPDATE SET
+        enabled = excluded.enabled,
+        interval_hours = excluded.interval_hours,
+        last_run_at = excluded.last_run_at,
+        next_run_at = excluded.next_run_at
+"#;
+
+#[cfg(feature = "postgres")]
+pub const UPSERT_IMAGE_SCHEDULE: &str = r#"
+    INSERT INTO agent_image_schedules (agent_id, enabled, interval_hours, last_run_at, next_run_at)
+    VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT(agent_id) DO UPDATE SET
+        enabled = excluded.enabled,
+        interval_hours = excluded.interval_hours,
+        last_run_at = excluded.last_run_at,
+        next_run_at = excluded.next_run_at
+"#;
+
+#[cfg(feature = "sqlite")]
+pub const SELECT_DUE_IMAGE_SCHEDULES: &str = "SELECT agent_id, enabled, interval_hours, last_run_at, next_run_at FROM agent_image_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at";
+
+#[cfg(feature = "postgres")]
+pub const SELECT_DUE_IMAGE_SCHEDULES: &str = "SELECT agent_id, enabled, interval_hours, last_run_at, next_run_at FROM agent_image_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= $1 ORDER BY next_run_at";
