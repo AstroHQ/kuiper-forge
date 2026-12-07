@@ -933,3 +933,45 @@ async fn test_image_update_over_agent_stream() {
         Err(SendError::NotConnected)
     );
 }
+
+/// When the registry drops an agent (a stale agent removed, or a reconnect replacing it), its stream ends, so the
+/// agent sees the closure and reconnects instead of talking to a stream nothing schedules on.
+#[tokio::test]
+async fn test_stream_ends_when_registry_drops_the_agent() {
+    install_crypto_provider();
+    let fixture = TestFixture::new(false).await;
+    let (agent_id, channel) = fixture.register_agent().await;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(AgentMessage {
+        payload: Some(AgentPayload::Status(AgentStatus {
+            available_slots: 1,
+            hostname: "test-host".to_string(),
+            agent_type: "tart".to_string(),
+            labels: vec!["self-hosted".to_string()],
+            max_vms: 1,
+            supports_image_updates: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut commands = AgentServiceClient::new(channel)
+        .agent_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(fixture.agent_registry.images(&agent_id).await.is_some());
+
+    fixture.agent_registry.unregister(&agent_id).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        // skip pings until the stream ends
+        while let Ok(Some(_)) = commands.message().await {}
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "stream still open after the registry dropped the agent"
+    );
+    drop(tx);
+}

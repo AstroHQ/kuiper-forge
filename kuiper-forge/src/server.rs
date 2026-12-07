@@ -24,7 +24,7 @@ use kuiper_agent_proto::{
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
@@ -579,6 +579,9 @@ impl AgentService for AgentServiceImpl {
         let fleet_notifier = self.fleet_notifier.clone();
         let pending_job_store = self.pending_job_store.clone();
         let agent_id_clone = agent_id.clone();
+        // weak, so this task doesn't keep the connection's command sender alive: when the registry drops it (a
+        // reconnect, or a stale agent removed) command_rx closes and the stream ends, as before
+        let agent = Arc::downgrade(&agent);
 
         // Spawn task to handle inbound messages and forward commands
         tokio::spawn(async move {
@@ -697,10 +700,10 @@ impl AgentService for AgentServiceImpl {
 
 /// Handle messages received from an agent
 /// `agent` is the connection the message came in on: image state goes there, not to whatever is registered under
-/// `agent_id` now, which may be a newer connection.
+/// `agent_id` now, which may be a newer connection. Nothing is kept once the registry has dropped it.
 async fn handle_agent_message(
     registry: &AgentRegistry,
-    agent: &Arc<RwLock<ConnectedAgent>>,
+    agent: &Weak<RwLock<ConnectedAgent>>,
     agent_id: &str,
     msg: AgentMessage,
     runner_state: Option<&Arc<RunnerStateStore>>,
@@ -736,7 +739,9 @@ async fn handle_agent_message(
                     label_sets,
                 )
                 .await;
-            agent.write().await.images.apply_status(&status);
+            if let Some(agent) = agent.upgrade() {
+                agent.write().await.images.apply_status(&status);
+            }
             let vm_names: Vec<String> = status.vms.iter().map(|vm| vm.name.clone()).collect();
             registry.settle_reservations(agent_id, &vm_names).await;
 
@@ -846,15 +851,17 @@ async fn handle_agent_message(
                     failed = images.images.iter().filter(|i| !i.success).count(),
                     "Image update finished"
                 );
-                agent.write().await.images.record_result(
-                    &command_id,
-                    ImageUpdateReport {
-                        finished_at: chrono::Utc::now(),
-                        success,
-                        error: result.error.clone(),
-                        images: images.images.clone(),
-                    },
-                );
+                if let Some(agent) = agent.upgrade() {
+                    agent.write().await.images.record_result(
+                        &command_id,
+                        ImageUpdateReport {
+                            finished_at: chrono::Utc::now(),
+                            success,
+                            error: result.error.clone(),
+                            images: images.images.clone(),
+                        },
+                    );
+                }
                 registry
                     .try_complete(
                         agent_id,
@@ -1431,7 +1438,16 @@ mod tests {
                 ..Default::default()
             })),
         };
-        handle_agent_message(&registry, &old, "a1", status, None, None, None).await;
+        handle_agent_message(
+            &registry,
+            &Arc::downgrade(&old),
+            "a1",
+            status,
+            None,
+            None,
+            None,
+        )
+        .await;
         assert!(old.read().await.images.checks_supported);
         assert!(!new.read().await.images.checks_supported);
 
@@ -1445,7 +1461,16 @@ mod tests {
                 })),
             })),
         };
-        handle_agent_message(&registry, &old, "a1", result, None, None, None).await;
+        handle_agent_message(
+            &registry,
+            &Arc::downgrade(&old),
+            "a1",
+            result,
+            None,
+            None,
+            None,
+        )
+        .await;
         assert!(old.read().await.images.last_check.is_some());
         assert!(new.read().await.images.last_result.is_none());
         assert!(new.read().await.images.last_check.is_none());
