@@ -58,6 +58,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       failures: failures,
       images: ImageUpdates.images(agent.agent_id),
       images_supported?: ImageUpdates.supported?(agent.agent_id),
+      checks_supported?: ImageUpdates.checks_supported?(agent.agent_id),
       # the schedule's times follow scheduled runs; the form keeps any unsaved edits
       schedule: current_schedule(agent.agent_id),
       performance: KuiperCoordinatorWeb.Admin.MetricsLive.agent_performance(agent.agent_id)
@@ -125,6 +126,13 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
 
         {:error, :busy} ->
           put_flash(socket, :error, "The agent is already updating its images")
+
+        {:error, :unsupported} ->
+          put_flash(
+            socket,
+            :error,
+            "Image check not sent: this agent's version can't check images without updating them"
+          )
 
         {:error, reason} ->
           put_flash(socket, :error, "Image check not sent: #{reason(reason)}")
@@ -412,7 +420,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
               {updates_available(@images)} update{if updates_available(@images) > 1, do: "s"} available
             </span>
             <button
-              :if={@images_supported? and Enum.any?(@images, &(&1.source != ""))}
+              :if={@checks_supported? and Enum.any?(@images, &(&1.source != ""))}
               id="check-images"
               class="btn btn-sm ml-auto"
               phx-click="check_images"

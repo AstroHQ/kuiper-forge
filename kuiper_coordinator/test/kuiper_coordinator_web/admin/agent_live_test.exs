@@ -529,6 +529,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       image_agent!("agent_chk", %AgentStatus{
         hostname: "agent_chk",
         supports_image_updates: true,
+        supports_image_checks: true,
         images: @digest_images
       })
 
@@ -571,6 +572,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       image_agent!("agent_tabs", %AgentStatus{
         hostname: "agent_tabs",
         supports_image_updates: true,
+        supports_image_checks: true,
         images: @digest_images
       })
 
@@ -651,6 +653,26 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       )
 
       assert has_element?(view, "#flash-info", "All images already current: macos-14")
+    end
+
+    test "an agent that predates image checks gets Update all but no Check now",
+         %{conn: conn} do
+      agent!("agent_prechk")
+
+      image_agent!("agent_prechk", %AgentStatus{
+        hostname: "agent_prechk",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_prechk")
+      assert has_element?(view, "#update-images-all")
+      refute has_element?(view, "#check-images")
+
+      # a stale page or forged event still isn't sent as a check
+      render_click(view, "check_images", %{})
+      assert has_element?(view, "#flash-error", "Image check not sent")
+      refute_receive {:command, _}, 50
     end
 
     test "an agent without image-update support says so and has no buttons", %{conn: conn} do

@@ -96,13 +96,35 @@ defmodule KuiperCoordinator.ImageUpdates.SendUpdateTest do
     assert ImageUpdates.send_update("silent") == {:error, :refused}
   end
 
-  test "send_check sends a check_only UpdateImagesCommand and returns its command id" do
+  test "an agent that updates images but doesn't report supports_image_checks isn't sent a check" do
+    # an older agent ignores check_only and would run the check as a full update
     fake_agent(
-      "checker",
-      %AgentStatus{hostname: "checker", supports_image_updates: true},
+      "pre_check",
+      %AgentStatus{hostname: "pre_check", supports_image_updates: true},
       &accept/1
     )
 
+    refute ImageUpdates.checks_supported?("pre_check")
+    assert ImageUpdates.send_check("pre_check") == {:error, :unsupported}
+    refute_received {:command, _, _}
+
+    # Update now still goes to it
+    assert ImageUpdates.send_update("pre_check") == :ok
+    assert_received {:command, _, {:update_images, %UpdateImagesCommand{check_only: false}}}
+  end
+
+  test "send_check sends a check_only UpdateImagesCommand and returns its command id" do
+    fake_agent(
+      "checker",
+      %AgentStatus{
+        hostname: "checker",
+        supports_image_updates: true,
+        supports_image_checks: true
+      },
+      &accept/1
+    )
+
+    assert ImageUpdates.checks_supported?("checker")
     assert {:ok, cid} = ImageUpdates.send_check("checker")
 
     assert_received {:command, ^cid,
@@ -127,7 +149,7 @@ defmodule KuiperCoordinator.ImageUpdates.SendUpdateTest do
 
     fake_agent(
       "busy2",
-      %AgentStatus{hostname: "busy2", supports_image_updates: true},
+      %AgentStatus{hostname: "busy2", supports_image_updates: true, supports_image_checks: true},
       &%CommandAck{command_id: &1, accepted: false, error: "image update already running"}
     )
 
