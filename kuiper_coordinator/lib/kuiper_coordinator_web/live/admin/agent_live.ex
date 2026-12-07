@@ -126,6 +126,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   defp reason(:unsupported), do: "the agent doesn't support image updates"
   defp reason(:timeout), do: "the agent didn't answer"
   defp reason(:disconnected), do: "the agent disconnected"
+  defp reason(:refused), do: "the agent turned it down without saying why"
   defp reason(other), do: to_string(other)
 
   defp update_flash(%CommandResult{success: false, error: error}, _),

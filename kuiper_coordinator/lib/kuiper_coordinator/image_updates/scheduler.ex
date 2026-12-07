@@ -73,11 +73,19 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
           {:exit, reason} -> {:error, {:exit, reason}}
         end
 
-      if result != :ok,
-        do: Logger.warning("scheduled image update for #{s.agent_id} skipped: #{inspect(result)}")
+      log_skip(s.agent_id, result)
 
       if result not in @retry, do: {:ok, _} = ImageUpdates.mark_run(s, now)
       {s.agent_id, result}
     end)
   end
+
+  # A busy agent is retried every tick while a long pull runs; keep that out of warnings.
+  defp log_skip(_agent_id, :ok), do: :ok
+
+  defp log_skip(agent_id, {:error, :busy}),
+    do: Logger.info("scheduled image update for #{agent_id} waiting: agent is busy")
+
+  defp log_skip(agent_id, result),
+    do: Logger.warning("scheduled image update for #{agent_id} skipped: #{inspect(result)}")
 end

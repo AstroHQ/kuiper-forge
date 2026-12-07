@@ -110,6 +110,8 @@ defmodule KuiperCoordinator.ImageUpdates do
   defp reply({:ok, %{error: error}}), do: refusal(error)
   defp reply({:error, _} = error), do: error
 
+  defp refusal(error) when error in [nil, ""], do: {:error, :refused}
+
   defp refusal(error) do
     if String.contains?(String.downcase(error), ["busy", "already running"]),
       do: {:error, :busy},

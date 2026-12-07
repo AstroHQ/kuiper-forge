@@ -85,4 +85,14 @@ defmodule KuiperCoordinator.ImageUpdates.SendUpdateTest do
     assert ImageUpdates.send_update("busy") == {:error, :busy}
     assert ImageUpdates.send_update("broken") == {:error, "tart not found"}
   end
+
+  test "a refusal without an error is {:error, :refused}, not an empty reason" do
+    fake_agent(
+      "silent",
+      %AgentStatus{hostname: "silent", supports_image_updates: true},
+      &%CommandAck{command_id: &1, accepted: false, error: ""}
+    )
+
+    assert ImageUpdates.send_update("silent") == {:error, :refused}
+  end
 end
