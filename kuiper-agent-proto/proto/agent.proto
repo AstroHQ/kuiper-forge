@@ -107,6 +107,9 @@ message AgentStatus {
     // The agent acts on UpdateImagesCommand. False from older agents and from agents whose backend can't update
     // images, so the coordinator never sends them one
     bool supports_image_updates = 14;
+    // The agent honors UpdateImagesCommand.check_only (looks up digests, pulls nothing). False from agents that
+    // predate it, which would run a check as a full update, so the coordinator never sends them a check
+    bool supports_image_checks = 15;
 }
 
 // One image an agent creates runners from
@@ -282,7 +285,8 @@ message UpdateImagesCommand {
     // Names from AgentStatus.images to update. Empty: every image that has a source
     repeated string images = 2;
     // Only check each image's source for a new digest (ImageInfo.latest_digest, update_available); pull nothing.
-    // Without it, each image is checked first and skipped when it's already current
+    // Without it, each image is checked first and skipped when it's already current. Only sent to agents with
+    // AgentStatus.supports_image_checks
     bool check_only = 3;
 }
 

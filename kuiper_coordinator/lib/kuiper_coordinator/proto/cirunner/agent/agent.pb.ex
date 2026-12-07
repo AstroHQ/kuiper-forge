@@ -120,6 +120,7 @@ defmodule Cirunner.Agent.AgentStatus do
   field :runner_kinds, 12, repeated: true, type: :string, json_name: "runnerKinds"
   field :images, 13, repeated: true, type: Cirunner.Agent.ImageInfo
   field :supports_image_updates, 14, type: :bool, json_name: "supportsImageUpdates"
+  field :supports_image_checks, 15, type: :bool, json_name: "supportsImageChecks"
 end
 
 defmodule Cirunner.Agent.ImageInfo do
