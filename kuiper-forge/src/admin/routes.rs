@@ -52,6 +52,10 @@ pub fn admin_router(state: Arc<AdminState>) -> Router {
             post(image_routes::update_images),
         )
         .route(
+            "/agents/{agent_id}/images/check",
+            post(image_routes::check_images),
+        )
+        .route(
             "/agents/{agent_id}/images/schedule",
             post(image_routes::save_schedule),
         )

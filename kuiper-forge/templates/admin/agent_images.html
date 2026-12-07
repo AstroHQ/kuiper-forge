@@ -2,8 +2,8 @@
 {% if let Some(img) = images %}
 <div class="card" id="images">
     <header>
-        <h2>Images</h2>
-        <p>The agent refreshes the images its own config names, from their OCI source. Running VMs keep the image they started with.</p>
+        <h2>Images{% if img.updates_available() > 0 %} <span class="badge" data-variant="outline" data-status="warn" id="images-available">{{ img.updates_available() }} update{% if img.updates_available() != 1 %}s{% endif %} available</span>{% endif %}</h2>
+        <p>The agent refreshes the images its own config names, from their OCI source, and skips any whose source hasn't changed. Running VMs keep the image they started with.</p>
     </header>
     <section>
     {% if let Some(n) = img.notice %}
@@ -23,6 +23,7 @@
                 <th>Image</th>
                 <th>Source</th>
                 <th>Updated</th>
+                <th>Source digest</th>
                 <th>State</th>
                 <th></th>
             </tr>
@@ -33,6 +34,18 @@
                 <td>{{ i.name }}</td>
                 <td>{% if i.source.is_empty() %}<span class="muted">local only, not updatable</span>{% else %}<code>{{ i.source }}</code>{% endif %}</td>
                 <td class="nowrap">{% if let Some(t) = i.updated_at %}{% call m::ts(t) %}{% endcall %}{% else %}<span class="muted">not since the agent started</span>{% endif %}</td>
+                <td>
+                    {% if i.source.is_empty() %}
+                    <span class="muted">-</span>
+                    {% else %}
+                    <span class="badge" data-variant="outline"{% if !i.check_status().is_empty() %} data-status="{{ i.check_status() }}"{% endif %}>{{ i.check_state() }}</span>
+                    {% if !i.current_digest.is_empty() || !i.latest_digest.is_empty() %}
+                    <div><code title="current {{ i.current_digest }}&#10;latest {{ i.latest_digest }}">{{ i.current_short() }}{% if i.update_available %} &rarr; {{ i.latest_short() }}{% endif %}</code></div>
+                    {% endif %}
+                    {% if !i.check_error.is_empty() %}<div><code class="failure-message">{{ i.check_error }}</code></div>{% endif %}
+                    {% if let Some(c) = i.checked_at %}<div class="muted">checked {% call m::ts(c) %}{% endcall %}</div>{% endif %}
+                    {% endif %}
+                </td>
                 <td>
                     {% if i.updating %}
                     <span class="badge" data-variant="outline" data-status="warn">Updating</span>
@@ -59,6 +72,9 @@
         <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/update">
             <button type="submit" class="btn">Update all now</button>
         </form>
+        <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/check">
+            <button type="submit" class="btn" data-variant="outline" title="Ask the agent whether its images' sources have changed. Nothing is pulled.">Check now</button>
+        </form>
     </div>
     {% endif %}
 
@@ -74,15 +90,32 @@
             finished {% call m::ts(r.finished_at) %}{% endcall %}
             {% if !r.error.is_empty() %}<div><code class="failure-message">{{ r.error }}</code></div>{% endif %}
             {% for u in r.images %}
-            <div class="muted">{{ u.name }}: {% if u.success %}updated{% else %}{{ u.error }}{% endif %}</div>
+            <div class="muted">{{ u.name }}: {% if !u.success %}{{ u.error }}{% else if u.skipped %}already current{% else %}updated{% endif %}</div>
             {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if let Some(r) = img.last_check %}
+    <div class="detail-grid" style="margin-top: 12px">
+        <div class="detail-label">Last check</div>
+        <div>
+            {% if r.success %}
+            <span class="badge" data-variant="outline" data-status="ok">Checked</span>
+            {% else %}
+            <span class="badge" data-variant="outline" data-status="bad">Failed</span>
+            {% endif %}
+            finished {% call m::ts(r.finished_at) %}{% endcall %}
+            {% for u in r.images %}{% if !u.success %}
+            <div class="muted">{{ u.name }}: {{ u.error }}</div>
+            {% endif %}{% endfor %}
         </div>
     </div>
     {% endif %}
 
     <h3 style="margin-top: 20px">Schedule</h3>
     <form method="post" action="/admin/agents/{{ agent.agent_id }}/images/schedule" class="schedule-form">
-        <label><input type="checkbox" name="enabled" value="on"{% if img.schedule.enabled %} checked{% endif %}> Update all images every</label>
+        <label><input type="checkbox" name="enabled" value="on"{% if img.schedule.enabled %} checked{% endif %}> Update changed images every</label>
         <input type="number" name="interval_hours" min="1" max="720" value="{{ img.schedule.interval_hours }}" class="input" style="width: 6rem"> hours
         <button type="submit" class="btn" data-variant="outline">Save schedule</button>
     </form>

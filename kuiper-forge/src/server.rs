@@ -855,6 +855,7 @@ async fn handle_agent_message(
                 registry
                     .record_image_result(
                         agent_id,
+                        &command_id,
                         ImageUpdateReport {
                             finished_at: chrono::Utc::now(),
                             success,
