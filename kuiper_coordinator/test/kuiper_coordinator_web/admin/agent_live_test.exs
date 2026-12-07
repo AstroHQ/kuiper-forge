@@ -463,6 +463,218 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       assert render(view) =~ "macos-14: pull failed"
     end
 
+    @digest_images [
+      %ImageInfo{
+        name: "macos-15",
+        source: "ghcr.io/astro/macos:15",
+        current_digest: "sha256:1111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        latest_digest: "sha256:2222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        update_available: true,
+        checked_at: 1_796_000_000
+      },
+      %ImageInfo{
+        name: "macos-14",
+        source: "ghcr.io/astro/macos:14",
+        current_digest: "sha256:3333333333cccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        latest_digest: "sha256:3333333333cccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        checked_at: 1_796_000_000
+      },
+      %ImageInfo{name: "macos-13", source: "ghcr.io/astro/macos:13"},
+      %ImageInfo{
+        name: "macos-12",
+        source: "ghcr.io/astro/macos:12",
+        checked_at: 1_796_000_000,
+        check_error: "registry unreachable"
+      },
+      %ImageInfo{name: "local-dev"}
+    ]
+
+    test "digest check: shows Update available / Up to date / Not checked with short digests",
+         %{conn: conn} do
+      agent!("agent_dig")
+
+      image_agent!("agent_dig", %AgentStatus{
+        hostname: "agent_dig",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_dig")
+
+      check = fn name, state ->
+        has_element?(view, "#image-#{name}-check[data-state=#{state}]")
+      end
+
+      assert check.("macos-15", "update-available")
+      # 12-character digests, current -> latest; the full ones are in the hover title
+      assert has_element?(view, "#image-macos-15-current-digest", "1111111111aa")
+      assert has_element?(view, "#image-macos-15-latest-digest", "2222222222bb")
+      assert has_element?(view, ~s(#image-macos-15-digest[title*="latest sha256:2222222222bb"]))
+      assert check.("macos-14", "up-to-date")
+      assert has_element?(view, "#image-macos-14-current-digest", "3333333333cc")
+      refute has_element?(view, "#image-macos-14-latest-digest")
+      assert check.("macos-13", "not-checked")
+      assert check.("macos-12", "check-failed")
+      assert has_element?(view, "#image-macos-12-check-error", "registry unreachable")
+      # an image without a source has nothing to check
+      refute has_element?(view, "#image-local-dev-check")
+      assert has_element?(view, "#images-available", "1 update available")
+    end
+
+    test "Check now sends a check_only command and its result says what it found",
+         %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_chk")
+
+      image_agent!("agent_chk", %AgentStatus{
+        hostname: "agent_chk",
+        supports_image_updates: true,
+        supports_image_checks: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_chk")
+
+      view |> element("#check-images") |> render_click()
+      assert has_element?(view, "#flash-info", "Image check sent")
+
+      assert_receive {:command,
+                      {:update_images,
+                       %UpdateImagesCommand{command_id: cid, images: [], check_only: true}}}
+
+      send(
+        view.pid,
+        {:agent_event, "agent_chk",
+         {:result,
+          %CommandResult{
+            command_id: cid,
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true}
+                 ]
+               }}
+          }}}
+      )
+
+      assert has_element?(view, "#flash-info", "Image check done")
+      refute has_element?(view, "#flash-info", "Images updated")
+    end
+
+    test "a check's result on another open page isn't reported as images updated (F4)",
+         %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_tabs")
+
+      image_agent!("agent_tabs", %AgentStatus{
+        hostname: "agent_tabs",
+        supports_image_updates: true,
+        supports_image_checks: true,
+        images: @digest_images
+      })
+
+      {:ok, clicker, _} = live(conn, ~p"/admin/agents/agent_tabs")
+      {:ok, watcher, _} = live(conn, ~p"/admin/agents/agent_tabs")
+
+      clicker |> element("#check-images") |> render_click()
+
+      assert_receive {:command,
+                      {:update_images, %UpdateImagesCommand{command_id: cid, check_only: true}}}
+
+      # the agent's answer reaches every subscribed page, as agent_server.ex broadcasts it
+      AgentRegistry.broadcast(
+        {:agent_event, "agent_tabs",
+         {:result,
+          %CommandResult{
+            command_id: cid,
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true}
+                 ]
+               }}
+          }}}
+      )
+
+      assert has_element?(clicker, "#flash-info", "Image check done")
+      # nothing was pulled, so the other page mustn't say images were updated
+      assert has_element?(watcher, "#flash-info", "Image check done")
+      refute has_element?(watcher, "#flash-info", "Images updated")
+    end
+
+    test "an update result shows skipped images as already current", %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_skip")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_skip")
+
+      send(
+        view.pid,
+        {:agent_event, "agent_skip",
+         {:result,
+          %CommandResult{
+            command_id: "c2",
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true, skipped: true}
+                 ]
+               }}
+          }}}
+      )
+
+      assert has_element?(
+               view,
+               "#flash-info",
+               "Images updated: macos-15; already current: macos-14"
+             )
+
+      send(
+        view.pid,
+        {:agent_event, "agent_skip",
+         {:result,
+          %CommandResult{
+            command_id: "c3",
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [%ImageUpdate{name: "macos-14", success: true, skipped: true}]
+               }}
+          }}}
+      )
+
+      assert has_element?(view, "#flash-info", "All images already current: macos-14")
+    end
+
+    test "an agent that predates image checks gets Update all but no Check now",
+         %{conn: conn} do
+      agent!("agent_prechk")
+
+      image_agent!("agent_prechk", %AgentStatus{
+        hostname: "agent_prechk",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_prechk")
+      assert has_element?(view, "#update-images-all")
+      refute has_element?(view, "#check-images")
+
+      # a stale page or forged event still isn't sent as a check
+      render_click(view, "check_images", %{})
+      assert has_element?(view, "#flash-error", "Image check not sent")
+      refute_receive {:command, _}, 50
+    end
+
     test "an agent without image-update support says so and has no buttons", %{conn: conn} do
       agent!("agent_old")
       image_agent!("agent_old", %AgentStatus{hostname: "agent_old"})

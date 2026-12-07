@@ -80,6 +80,14 @@ defmodule KuiperCoordinator.ImageUpdates do
   end
 
   @doc """
+  True when the connected agent reports supports_image_checks. An agent that updates images
+  but predates check_only ignores that field and would run a check as a full update.
+  """
+  def checks_supported?(agent_id) do
+    match?(%{status: %AgentStatus{supports_image_checks: true}}, AgentRegistry.lookup(agent_id))
+  end
+
+  @doc """
   Sends an UpdateImagesCommand for `names` (empty = every image the agent can update) to a
   connected agent that reports supports_image_updates, and waits for its ack. The pull itself
   runs on the agent; its UpdateImagesResult arrives later as an `{:agent_event, id, {:result, _}}`
@@ -87,18 +95,50 @@ defmodule KuiperCoordinator.ImageUpdates do
   as not run rather than failed.
   """
   def send_update(agent_id, names \\ []) do
+    case send_command(agent_id, names, false) do
+      {:ok, _command_id} -> :ok
+      error -> error
+    end
+  end
+
+  @doc """
+  Asks the agent to check its images' digests without pulling anything (UpdateImagesCommand with
+  check_only). Only sent to agents that report supports_image_checks, since an older agent would
+  run it as a full update (`{:error, :unsupported}` otherwise). Refuses like `send_update/2`; on an accepted ack returns `{:ok, command_id}`, so
+  the caller can tell the check's UpdateImagesResult from an update's. What the check finds
+  arrives in the agent's next AgentStatus (ImageInfo.update_available and the digests).
+  Every page following the agent hears `{:agent_event, id, {:image_check_sent, command_id}}`
+  first, so they all tell the check's result from an update's.
+  """
+  def send_check(agent_id, names \\ []), do: send_command(agent_id, names, true)
+
+  defp send_command(agent_id, names, check_only) do
     case AgentRegistry.lookup(agent_id) do
       nil ->
         {:error, :not_connected}
 
+      # an agent without supports_image_checks would ignore check_only and pull
+      %{status: %AgentStatus{supports_image_checks: false}} when check_only ->
+        {:error, :unsupported}
+
       %{status: %AgentStatus{supports_image_updates: true}} ->
         command_id = Ecto.UUID.generate()
-        cmd = %UpdateImagesCommand{command_id: command_id, images: names}
-        Logger.info("image update sent to #{agent_id} (#{describe(names)})")
+        cmd = %UpdateImagesCommand{command_id: command_id, images: names, check_only: check_only}
+        # Tell every open page about a check before it's sent, so whichever page sees its
+        # result reports it as a check, not as images updated
+        if check_only,
+          do: AgentRegistry.broadcast({:agent_event, agent_id, {:image_check_sent, command_id}})
+
+        verb = if check_only, do: "check", else: "update"
+        Logger.info("image #{verb} sent to #{agent_id} (#{describe(names)})")
 
         agent_id
         |> AgentRegistry.send_command(command_id, {:update_images, cmd}, @ack_timeout)
         |> reply()
+        |> case do
+          :ok -> {:ok, command_id}
+          error -> error
+        end
 
       _ ->
         {:error, :unsupported}
