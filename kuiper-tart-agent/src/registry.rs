@@ -81,12 +81,10 @@ impl OciRef {
 }
 
 /// The digest tart's cache has `image` (an OCI ref) at: tart keeps each pulled tag as a symlink to a directory named
-/// after the manifest digest, under `$TART_HOME/cache/OCIs/<host>/<namespace>/<tag>`. None if it isn't pulled.
+/// after the manifest digest, under `$TART_HOME/cache/OCIs/<host>/<namespace>/<tag>`. A ref pinned to a
+/// digest is that directory itself. None if it isn't pulled (or its cache was deleted), so an update pulls it.
 pub fn cached_digest(tart_home: &Path, image: &str) -> Option<String> {
     let oci = OciRef::parse(image).ok()?;
-    if let Some(digest) = oci.digest() {
-        return Some(digest.to_string());
-    }
     let mut path = tart_home
         .join("cache")
         .join("OCIs")
@@ -376,10 +374,14 @@ mod tests {
             Some(digest)
         );
         assert_eq!(cached_digest(&home, "127.0.0.1:5000/org/image:other"), None);
-        // pinned refs are their own digest
+        // a pinned ref is cached only once its digest directory is there
         assert_eq!(
-            cached_digest(&home, "ghcr.io/x/y@sha256:feed").as_deref(),
-            Some("sha256:feed")
+            cached_digest(&home, "127.0.0.1:5000/org/image@sha256:feed"),
+            None
+        );
+        assert_eq!(
+            cached_digest(&home, &format!("127.0.0.1:5000/org/image@{digest}")).as_deref(),
+            Some(digest)
         );
         std::fs::remove_dir_all(home).unwrap();
     }
