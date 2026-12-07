@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,9 @@ use async_trait::async_trait;
 use kuiper_agent_lib::guest::Job;
 use kuiper_agent_lib::labels::{self, Capability};
 use kuiper_agent_lib::runner_cache::RunnerCache;
-use kuiper_agent_lib::vm_agent::{BackendResult, JobContext, Limit, LimitNames, Usage, VmBackend};
+use kuiper_agent_lib::vm_agent::{
+    BackendResult, ImageUpdateOutcome, JobContext, Limit, LimitNames, Usage, VmBackend,
+};
 use kuiper_agent_proto::{CreateRunnerCommand, ImageInfo};
 use serde::Deserialize;
 use tokio::process::Command;
@@ -27,6 +29,7 @@ use tracing::{debug, info, warn};
 use crate::config::TartConfig;
 use crate::error::{Error, Result};
 use crate::images::{ImageUpdater, TartCli};
+use crate::registry::OciRegistry;
 use crate::ssh::{self, RunnerProgram, SshConfig};
 
 /// Timeout for tart CLI commands (clone, stop, delete, ip).
@@ -129,6 +132,7 @@ impl TartBackend {
         ssh_config: SshConfig,
         log_dir: PathBuf,
         runner_cache: RunnerCache,
+        data_dir: &Path,
     ) -> Self {
         // base labels plus one image mapping's labels each, then base_image alone
         let labels: Vec<String> = agent_labels.iter().map(|l| l.to_lowercase()).collect();
@@ -137,8 +141,10 @@ impl TartBackend {
         let changed = Arc::new(Notify::new());
         let images = ImageUpdater::new(
             Arc::new(TartCli),
+            Arc::new(OciRegistry::new()),
             capabilities.iter().map(|capability| capability.id.clone()),
             &config.image_sources,
+            Some(data_dir.join("image-digests.json")),
             changed.clone(),
         );
         Self {
@@ -546,12 +552,20 @@ impl VmBackend for TartBackend {
         self.images.infos()
     }
 
-    /// Pull an OCI image, or rebuild a local image from its source. The image's OS is looked up again afterwards.
-    async fn update_image(&self, image: &str) -> BackendResult<()> {
+    /// Pull an OCI image, or rebuild a local image from its source, unless its source's digest hasn't changed. The
+    /// image's OS is looked up again after an update.
+    async fn update_image(&self, image: &str) -> BackendResult<ImageUpdateOutcome> {
         let result = self.images.update(image).await;
-        self.image_os.write().await.remove(image);
+        if !matches!(result, Ok(ImageUpdateOutcome::AlreadyCurrent)) {
+            self.image_os.write().await.remove(image);
+        }
         self.changed.notify_one();
         Ok(result?)
+    }
+
+    /// Look up whether the image's source has a new digest; status shows it.
+    async fn check_image(&self, image: &str) -> BackendResult<()> {
+        Ok(self.images.check(image).await?)
     }
 }
 
@@ -754,6 +768,7 @@ mod tests {
             SshConfig::default(),
             std::env::temp_dir(),
             RunnerCache::new(std::env::temp_dir(), &Default::default()).unwrap(),
+            &std::env::temp_dir(),
         );
         assert_eq!(
             backend.limits(),

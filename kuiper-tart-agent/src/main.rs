@@ -25,6 +25,7 @@ mod error;
 mod host_checks;
 mod images;
 mod install;
+mod registry;
 mod setup;
 mod ssh;
 mod update;
@@ -234,6 +235,7 @@ async fn main() -> anyhow::Result<()> {
         SshConfig::from_config(&config.tart.ssh),
         data_dir.join("logs"),
         RunnerCache::new(data_dir.join("runner-cache"), &config.runner_cache)?,
+        &data_dir,
     ));
     info!("Capabilities: {:?}", backend.capabilities());
 
