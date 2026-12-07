@@ -203,41 +203,46 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   defp updates_available(images),
     do: Enum.count(images, &(&1.source != "" and &1.update_available))
 
+  defp check_state(%{check_error: e}) when e != "", do: "check-failed"
+  defp check_state(%{update_available: true}), do: "update-available"
+  defp check_state(%{checked_at: t}) when t > 0, do: "up-to-date"
+  defp check_state(_), do: "not-checked"
+
   defp check_badge(assigns) do
+    assigns = assign(assigns, :state, check_state(assigns.image))
+
     ~H"""
     <span :if={@image.source == ""} class="opacity-60">-</span>
     <div :if={@image.source != ""} class="flex flex-col gap-0.5">
-      <span>
-        <span :if={@image.check_error != ""} class="badge badge-error badge-sm">Check failed</span>
-        <span
-          :if={@image.check_error == "" and @image.update_available}
-          class="badge badge-warning badge-sm"
-        >
+      <span id={"image-#{@image.name}-check"} data-state={@state}>
+        <span :if={@state == "check-failed"} class="badge badge-error badge-sm">Check failed</span>
+        <span :if={@state == "update-available"} class="badge badge-warning badge-sm">
           Update available
         </span>
-        <span
-          :if={@image.check_error == "" and !@image.update_available and @image.checked_at > 0}
-          class="badge badge-success badge-sm badge-outline"
-        >
+        <span :if={@state == "up-to-date"} class="badge badge-success badge-sm badge-outline">
           Up to date
         </span>
-        <span
-          :if={@image.check_error == "" and !@image.update_available and @image.checked_at == 0}
-          class="badge badge-ghost badge-sm"
-        >
-          Not checked
-        </span>
+        <span :if={@state == "not-checked"} class="badge badge-ghost badge-sm">Not checked</span>
       </span>
       <span
         :if={@image.current_digest != "" or @image.latest_digest != ""}
+        id={"image-#{@image.name}-digest"}
         class="font-mono text-xs opacity-70"
         title={"current #{@image.current_digest}\nlatest #{@image.latest_digest}"}
       >
-        {short_digest(@image.current_digest)}<span :if={@image.update_available}> &rarr; {short_digest(
-          @image.latest_digest
-        )}</span>
+        <span id={"image-#{@image.name}-current-digest"}>{short_digest(@image.current_digest)}</span>
+        <span :if={@image.update_available}>
+          &rarr;
+          <span id={"image-#{@image.name}-latest-digest"}>{short_digest(@image.latest_digest)}</span>
+        </span>
       </span>
-      <span :if={@image.check_error != ""} class="text-xs text-error">{@image.check_error}</span>
+      <span
+        :if={@image.check_error != ""}
+        id={"image-#{@image.name}-check-error"}
+        class="text-xs text-error"
+      >
+        {@image.check_error}
+      </span>
       <span :if={@image.checked_at > 0} class="text-xs opacity-60">
         checked {updated_at(@image.checked_at)}
       </span>

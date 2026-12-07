@@ -501,20 +501,24 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
 
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_dig")
 
-      row = fn name -> view |> element("#image-#{name}") |> render() end
+      check = fn name, state ->
+        has_element?(view, "#image-#{name}-check[data-state=#{state}]")
+      end
 
-      assert row.("macos-15") =~ "Update available"
+      assert check.("macos-15", "update-available")
       # 12-character digests, current -> latest; the full ones are in the hover title
-      assert row.("macos-15") =~ ~r/>\s*1111111111aa<span> → 2222222222bb</
-      assert row.("macos-14") =~ "Up to date"
-      assert row.("macos-14") =~ ~r/>\s*3333333333cc\s*</
-      refute row.("macos-14") =~ "→"
-      assert row.("macos-13") =~ "Not checked"
-      assert row.("macos-12") =~ "Check failed"
-      assert row.("macos-12") =~ "registry unreachable"
+      assert has_element?(view, "#image-macos-15-current-digest", "1111111111aa")
+      assert has_element?(view, "#image-macos-15-latest-digest", "2222222222bb")
+      assert has_element?(view, ~s(#image-macos-15-digest[title*="latest sha256:2222222222bb"]))
+      assert check.("macos-14", "up-to-date")
+      assert has_element?(view, "#image-macos-14-current-digest", "3333333333cc")
+      refute has_element?(view, "#image-macos-14-latest-digest")
+      assert check.("macos-13", "not-checked")
+      assert check.("macos-12", "check-failed")
+      assert has_element?(view, "#image-macos-12-check-error", "registry unreachable")
       # an image without a source has nothing to check
-      refute row.("local-dev") =~ "Not checked"
-      assert view |> element("#images") |> render() =~ "1 update available"
+      refute has_element?(view, "#image-local-dev-check")
+      assert has_element?(view, "#images-available", "1 update available")
     end
 
     test "Check now sends a check_only command and its result says what it found",
@@ -530,7 +534,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
 
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_chk")
 
-      assert view |> element("#check-images") |> render_click() =~ "Image check sent"
+      view |> element("#check-images") |> render_click()
+      assert has_element?(view, "#flash-info", "Image check sent")
 
       assert_receive {:command,
                       {:update_images,
@@ -554,9 +559,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
           }}}
       )
 
-      html = render(view)
-      assert html =~ "Image check done"
-      refute html =~ "Images updated"
+      assert has_element?(view, "#flash-info", "Image check done")
+      refute has_element?(view, "#flash-info", "Images updated")
     end
 
     test "an update result shows skipped images as already current", %{conn: conn} do
@@ -582,9 +586,11 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
           }}}
       )
 
-      html = render(view)
-      assert html =~ "Images updated: macos-15"
-      assert html =~ "already current: macos-14"
+      assert has_element?(
+               view,
+               "#flash-info",
+               "Images updated: macos-15; already current: macos-14"
+             )
 
       send(
         view.pid,
@@ -601,7 +607,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
           }}}
       )
 
-      assert render(view) =~ "All images already current: macos-14"
+      assert has_element?(view, "#flash-info", "All images already current: macos-14")
     end
 
     test "an agent without image-update support says so and has no buttons", %{conn: conn} do
