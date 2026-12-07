@@ -13,11 +13,13 @@ pub use tracker::{Claim, Limit, LimitNames, Removal, ReserveError, Tracker, Usag
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kuiper_agent_proto::{
-    AgentStatus, CreateRunnerCommand, LabelSet, RunnerEventType, RunnerTimings,
+    AgentStatus, CommandResult, CommandResultPayload, CreateRunnerCommand, ImageInfo, ImageUpdate,
+    LabelSet, RunnerEventType, RunnerTimings, UpdateImagesCommand, UpdateImagesResult,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -93,6 +95,23 @@ pub trait VmBackend: Send + Sync + 'static {
     /// A DestroyRunner named a VM this agent doesn't track (say, left over from before a restart).
     async fn destroy_untracked(&self, vm_id: &str) -> BackendResult<()> {
         Err(format!("No VM with ID or name '{vm_id}' on this agent").into())
+    }
+
+    /// The backend can refresh its images from their sources ([`Self::update_image`]). Sent in `AgentStatus`, so
+    /// the coordinator only sends UpdateImages to agents that say yes.
+    fn supports_image_updates(&self) -> bool {
+        false
+    }
+
+    /// The images the agent's config names, and where each is refreshed from.
+    async fn images(&self) -> Vec<ImageInfo> {
+        Vec::new()
+    }
+
+    /// Refresh `image` (one of [`Self::images`] with a source) from its source. [`VmAgent`] runs one update at a
+    /// time.
+    async fn update_image(&self, image: &str) -> BackendResult<()> {
+        Err(format!("This agent can't update image '{image}'").into())
     }
 }
 
@@ -276,6 +295,8 @@ pub struct VmAgent<B: VmBackend> {
     cert_store: AgentCertStore,
     info: AgentInfo,
     keep_failed_vms: bool,
+    /// An UpdateImages is running; another is rejected until it's done
+    updating_images: Arc<AtomicBool>,
 }
 
 impl<B: VmBackend> VmAgent<B> {
@@ -287,6 +308,7 @@ impl<B: VmBackend> VmAgent<B> {
             cert_store,
             info,
             keep_failed_vms: false,
+            updating_images: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -385,6 +407,29 @@ impl<B: VmBackend> VmAgent<B> {
                     let agent = self.clone();
                     let events = connection.events.clone();
                     tokio::spawn(async move { agent.handle_destroy(cmd.vm_id, events).await });
+                }
+                runtime::RunnerCommand::UpdateImages(cmd) => {
+                    let busy = match self.begin_image_update() {
+                        Ok(busy) => busy,
+                        Err(e) => {
+                            warn!("Rejecting UpdateImages {}: {}", cmd.command_id, e);
+                            let _ = connection
+                                .events
+                                .command_ack(cmd.command_id, false, e)
+                                .await;
+                            continue;
+                        }
+                    };
+                    let _ = connection
+                        .events
+                        .command_ack(cmd.command_id.clone(), true, String::new())
+                        .await;
+                    let agent = self.clone();
+                    let events = connection.events.clone();
+                    tokio::spawn(async move {
+                        let _busy = busy;
+                        agent.handle_update_images(cmd, events).await
+                    });
                 }
             }
         }
@@ -632,6 +677,75 @@ impl<B: VmBackend> VmAgent<B> {
         destroys.join_all().await;
     }
 
+    /// Take the one image-update slot, or say why not. The slot frees when the returned guard drops.
+    fn begin_image_update(&self) -> Result<UpdatingImages, String> {
+        if !self.backend.supports_image_updates() {
+            return Err("This agent can't update images".to_string());
+        }
+        if self.updating_images.swap(true, Ordering::SeqCst) {
+            return Err("An image update is already running on this agent".to_string());
+        }
+        Ok(UpdatingImages(self.updating_images.clone()))
+    }
+
+    /// Update the command's images one at a time and report how each went.
+    async fn handle_update_images(&self, cmd: UpdateImagesCommand, events: EventSender) {
+        let known = self.backend.images().await;
+        let names = if cmd.images.is_empty() {
+            known
+                .iter()
+                .filter(|image| !image.source.is_empty())
+                .map(|image| image.name.clone())
+                .collect()
+        } else {
+            cmd.images
+        };
+
+        let mut updates = Vec::with_capacity(names.len());
+        for name in names {
+            let result = match known.iter().find(|image| image.name == name) {
+                None => Err(format!("'{name}' isn't an image this agent's config names")),
+                Some(image) if image.source.is_empty() => {
+                    Err(format!("Image '{name}' has no source to update from"))
+                }
+                Some(_) => {
+                    info!("Updating image {}", name);
+                    self.backend
+                        .update_image(&name)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            };
+            match &result {
+                Ok(()) => info!("Image {} updated", name),
+                Err(e) => warn!("Updating image {} failed: {}", name, e),
+            }
+            updates.push(ImageUpdate {
+                name,
+                success: result.is_ok(),
+                error: result.err().unwrap_or_default(),
+            });
+        }
+
+        let error = updates
+            .iter()
+            .filter(|update| !update.success)
+            .map(|update| format!("{}: {}", update.name, update.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let result = CommandResult {
+            command_id: cmd.command_id,
+            success: error.is_empty(),
+            error,
+            result: Some(CommandResultPayload::UpdateImages(UpdateImagesResult {
+                images: updates,
+            })),
+        };
+        if let Err(e) = events.command_result(result).await {
+            error!("Failed to send UpdateImages result: {}", e);
+        }
+    }
+
     /// The agent's current status.
     pub async fn status(&self) -> AgentStatus {
         let external = self.backend.external_usage().await;
@@ -669,7 +783,18 @@ impl<B: VmBackend> VmAgent<B> {
             limits: self.tracker.capacity_limits(&external).await,
             // forgejo-runner one-job, from kuiper-forge's forgejo-runner releases
             runner_kinds: vec!["forgejo".to_string()],
+            images: self.backend.images().await,
+            supports_image_updates: self.backend.supports_image_updates(),
         }
+    }
+}
+
+/// Holds [`VmAgent`]'s image-update slot until dropped, even if the update panics.
+struct UpdatingImages(Arc<AtomicBool>);
+
+impl Drop for UpdatingImages {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -824,6 +949,247 @@ mod tests {
         assert_eq!(backend.destroyed.load(Ordering::SeqCst), 1);
         assert_eq!(agent.tracker.count().await, 0);
         assert!(lifecycle.await.unwrap().is_err());
+    }
+
+    /// A backend with images "oci" (an OCI ref), "local" (with a source) and "plain" (no source). Updates wait for
+    /// `updates` to hand out a permit; updating "local" fails.
+    struct ImageBackend {
+        updates: Semaphore,
+        updated: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ImageBackend {
+        fn new(permits: usize) -> Arc<Self> {
+            Arc::new(Self {
+                updates: Semaphore::new(permits),
+                updated: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl VmBackend for ImageBackend {
+        type Vm = u32;
+
+        fn labels(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn capabilities(&self) -> Vec<Capability> {
+            Vec::new()
+        }
+        fn select_image(&self, _cmd: &CreateRunnerCommand) -> String {
+            "oci".into()
+        }
+        fn limits(&self) -> Vec<Limit> {
+            Vec::new()
+        }
+        async fn image_limits(&self, _image: &str) -> LimitNames {
+            &[]
+        }
+        async fn create(&self, _name: &str, _image: &str) -> BackendResult<u32> {
+            unreachable!()
+        }
+        fn vm_id(&self, vm: &u32) -> String {
+            vm.to_string()
+        }
+        async fn start(&self, _vm: &u32) -> BackendResult<IpAddr> {
+            unreachable!()
+        }
+        async fn run_job(
+            &self,
+            _vm: &u32,
+            _ip: IpAddr,
+            _job: &Job<'_>,
+            _ctx: &JobContext,
+        ) -> BackendResult<()> {
+            unreachable!()
+        }
+        async fn destroy(&self, _vm: &u32, _name: &str) -> BackendResult<()> {
+            unreachable!()
+        }
+        fn supports_image_updates(&self) -> bool {
+            true
+        }
+        async fn images(&self) -> Vec<ImageInfo> {
+            let image = |name: &str, source: &str| ImageInfo {
+                name: name.into(),
+                source: source.into(),
+                ..Default::default()
+            };
+            vec![
+                image("oci", "oci"),
+                image("local", "ghcr.io/x/local:1"),
+                image("plain", ""),
+            ]
+        }
+        async fn update_image(&self, image: &str) -> BackendResult<()> {
+            self.updates.acquire().await.unwrap().forget();
+            self.updated.lock().unwrap().push(image.to_string());
+            if image == "local" {
+                return Err("pull failed: no such tag".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn test_agent<B: VmBackend>(backend: Arc<B>) -> Arc<VmAgent<B>> {
+        let dir = std::env::temp_dir().join("kuiper-vm-agent-test-certs");
+        Arc::new(VmAgent::new(
+            backend,
+            AgentCertStore::new(dir),
+            AgentInfo {
+                agent_type: "test".into(),
+                version: "0".into(),
+            },
+        ))
+    }
+
+    /// Serve `agent` on a fake connection: returns the command sender and the agent's outgoing messages.
+    fn serve_fake<B: VmBackend>(
+        agent: Arc<VmAgent<B>>,
+    ) -> (
+        tokio::sync::mpsc::Sender<runtime::RunnerCommand>,
+        tokio::sync::mpsc::Receiver<kuiper_agent_proto::AgentMessage>,
+    ) {
+        let (command_tx, commands) = tokio::sync::mpsc::channel(8);
+        let (events, rx) = EventSender::for_test();
+        tokio::spawn(agent.serve(runtime::Connection { commands, events }));
+        (command_tx, rx)
+    }
+
+    fn update_images(id: &str, images: &[&str]) -> runtime::RunnerCommand {
+        runtime::RunnerCommand::UpdateImages(UpdateImagesCommand {
+            command_id: id.into(),
+            images: images.iter().map(|i| i.to_string()).collect(),
+        })
+    }
+
+    async fn next_ack(
+        rx: &mut tokio::sync::mpsc::Receiver<kuiper_agent_proto::AgentMessage>,
+    ) -> kuiper_agent_proto::CommandAck {
+        match rx.recv().await.unwrap().payload {
+            Some(kuiper_agent_proto::AgentPayload::Ack(ack)) => ack,
+            other => panic!("expected an ack, got {other:?}"),
+        }
+    }
+
+    async fn next_result(
+        rx: &mut tokio::sync::mpsc::Receiver<kuiper_agent_proto::AgentMessage>,
+    ) -> (CommandResult, UpdateImagesResult) {
+        match rx.recv().await.unwrap().payload {
+            Some(kuiper_agent_proto::AgentPayload::Result(result)) => {
+                let Some(CommandResultPayload::UpdateImages(images)) = result.result.clone() else {
+                    panic!("expected an UpdateImages result, got {result:?}");
+                };
+                (result, images)
+            }
+            other => panic!("expected a result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_images_rejected_while_one_runs() {
+        let backend = ImageBackend::new(0);
+        let (commands, mut rx) = serve_fake(test_agent(backend.clone()));
+
+        commands.send(update_images("u1", &["oci"])).await.unwrap();
+        let ack = next_ack(&mut rx).await;
+        assert!(ack.accepted, "first update is taken: {ack:?}");
+
+        // the first is still pulling, so a second is turned away
+        commands.send(update_images("u2", &["oci"])).await.unwrap();
+        let ack = next_ack(&mut rx).await;
+        assert_eq!(ack.command_id, "u2");
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("already running"), "{}", ack.error);
+
+        backend.updates.add_permits(1);
+        let (result, images) = next_result(&mut rx).await;
+        assert_eq!(result.command_id, "u1");
+        assert!(result.success, "{result:?}");
+        assert_eq!(images.images.len(), 1);
+
+        // once it's done, another is taken
+        backend.updates.add_permits(1);
+        commands.send(update_images("u3", &["oci"])).await.unwrap();
+        assert!(next_ack(&mut rx).await.accepted);
+        assert!(next_result(&mut rx).await.0.success);
+    }
+
+    #[tokio::test]
+    async fn test_update_images_reports_each_failure() {
+        let backend = ImageBackend::new(10);
+        let (commands, mut rx) = serve_fake(test_agent(backend.clone()));
+
+        commands
+            .send(update_images("u1", &["oci", "local", "plain", "other"]))
+            .await
+            .unwrap();
+        assert!(next_ack(&mut rx).await.accepted);
+        let (result, images) = next_result(&mut rx).await;
+        assert!(!result.success);
+        let outcome: Vec<_> = images
+            .images
+            .iter()
+            .map(|i| (i.name.as_str(), i.success))
+            .collect();
+        assert_eq!(
+            outcome,
+            [
+                ("oci", true),
+                ("local", false),
+                ("plain", false),
+                ("other", false)
+            ]
+        );
+        assert!(images.images[1].error.contains("no such tag"));
+        assert!(images.images[2].error.contains("no source"));
+        assert!(images.images[3].error.contains("isn't an image"));
+        assert!(
+            result.error.contains("local: pull failed"),
+            "{}",
+            result.error
+        );
+        // only images with a source this agent names reach the backend
+        assert_eq!(*backend.updated.lock().unwrap(), ["oci", "local"]);
+    }
+
+    #[tokio::test]
+    async fn test_update_images_empty_means_every_image_with_a_source() {
+        let backend = ImageBackend::new(10);
+        let (commands, mut rx) = serve_fake(test_agent(backend.clone()));
+
+        commands.send(update_images("u1", &[])).await.unwrap();
+        assert!(next_ack(&mut rx).await.accepted);
+        let (_, images) = next_result(&mut rx).await;
+        assert_eq!(images.images.len(), 2);
+        assert_eq!(*backend.updated.lock().unwrap(), ["oci", "local"]);
+    }
+
+    #[tokio::test]
+    async fn test_update_images_rejected_by_backend_without_support() {
+        let backend = Arc::new(SlowCloneBackend {
+            clones: Semaphore::new(0),
+            destroyed: AtomicU32::new(0),
+        });
+        let agent = test_agent(backend);
+        let status = agent.status().await;
+        assert!(!status.supports_image_updates);
+        assert!(status.images.is_empty());
+
+        let (commands, mut rx) = serve_fake(agent);
+        commands.send(update_images("u1", &[])).await.unwrap();
+        let ack = next_ack(&mut rx).await;
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("can't update images"), "{}", ack.error);
+    }
+
+    #[tokio::test]
+    async fn test_status_reports_images() {
+        let status = test_agent(ImageBackend::new(0)).status().await;
+        assert!(status.supports_image_updates);
+        let names: Vec<_> = status.images.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["oci", "local", "plain"]);
     }
 
     fn ms(t: &RunnerTimings, step: &str) -> Option<u64> {
