@@ -17,7 +17,7 @@ use kuiper_agent_lib::guest::Job;
 use kuiper_agent_lib::labels::{self, Capability};
 use kuiper_agent_lib::runner_cache::RunnerCache;
 use kuiper_agent_lib::vm_agent::{BackendResult, JobContext, Limit, LimitNames, Usage, VmBackend};
-use kuiper_agent_proto::CreateRunnerCommand;
+use kuiper_agent_proto::{CreateRunnerCommand, ImageInfo};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::{Notify, RwLock};
@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::TartConfig;
 use crate::error::{Error, Result};
+use crate::images::{ImageUpdater, TartCli};
 use crate::ssh::{self, RunnerProgram, SshConfig};
 
 /// Timeout for tart CLI commands (clone, stop, delete, ip).
@@ -117,6 +118,8 @@ pub struct TartBackend {
     image_os: RwLock<HashMap<String, GuestOs>>,
     /// Names of the VMs this agent has created and not yet deleted, so they don't count as external
     ours: RwLock<HashSet<String>>,
+    /// Coordinator-driven image updates, which clones coordinate with
+    images: ImageUpdater,
 }
 
 impl TartBackend {
@@ -131,6 +134,13 @@ impl TartBackend {
         let labels: Vec<String> = agent_labels.iter().map(|l| l.to_lowercase()).collect();
         let capabilities =
             labels::capabilities(&labels, &config.base_image, &config.image_mappings);
+        let changed = Arc::new(Notify::new());
+        let images = ImageUpdater::new(
+            Arc::new(TartCli),
+            capabilities.iter().map(|capability| capability.id.clone()),
+            &config.image_sources,
+            changed.clone(),
+        );
         Self {
             config,
             agent_labels,
@@ -139,10 +149,11 @@ impl TartBackend {
             ssh_config,
             log_dir,
             runner_cache,
-            changed: Arc::new(Notify::new()),
+            changed,
             external: RwLock::new(Usage::new()),
             image_os: RwLock::new(HashMap::new()),
             ours: RwLock::new(HashSet::new()),
+            images,
         }
     }
 
@@ -244,7 +255,11 @@ impl TartBackend {
         let known_os = self.known_image_os(image).await;
         self.ours.write().await.insert(name.to_string());
         info!("Creating VM {} from image {}", name, image);
-        if let Err(e) = tart_clone(image, name).await {
+        // an image update can't swap the image out mid-clone
+        let swap_guard = self.images.clone_guard(image).await;
+        let cloned = tart_clone(image, name).await;
+        drop(swap_guard);
+        if let Err(e) = cloned {
             self.ours.write().await.remove(name);
             return Err(e);
         }
@@ -522,12 +537,28 @@ impl VmBackend for TartBackend {
         self.stop_and_delete(vm_id).await;
         Ok(())
     }
+
+    fn supports_image_updates(&self) -> bool {
+        true
+    }
+
+    async fn images(&self) -> Vec<ImageInfo> {
+        self.images.infos()
+    }
+
+    /// Pull an OCI image, or rebuild a local image from its source. The image's OS is looked up again afterwards.
+    async fn update_image(&self, image: &str) -> BackendResult<()> {
+        let result = self.images.update(image).await;
+        self.image_os.write().await.remove(image);
+        self.changed.notify_one();
+        Ok(result?)
+    }
 }
 
 // --- Tart CLI wrappers ---
 
 /// Clone a VM from template.
-async fn tart_clone(source: &str, target: &str) -> Result<()> {
+pub(crate) async fn tart_clone(source: &str, target: &str) -> Result<()> {
     let output = timeout(
         TART_COMMAND_TIMEOUT,
         Command::new("tart")
@@ -567,7 +598,7 @@ async fn tart_stop(name: &str) -> Result<()> {
 }
 
 /// Delete a VM.
-async fn tart_delete(name: &str) -> Result<()> {
+pub(crate) async fn tart_delete(name: &str) -> Result<()> {
     let output = timeout(
         TART_COMMAND_TIMEOUT,
         Command::new("tart").args(["delete", name]).output(),
@@ -583,8 +614,25 @@ async fn tart_delete(name: &str) -> Result<()> {
     }
 }
 
+/// Rename a local VM.
+pub(crate) async fn tart_rename(from: &str, to: &str) -> Result<()> {
+    let output = timeout(
+        TART_COMMAND_TIMEOUT,
+        Command::new("tart").args(["rename", from, to]).output(),
+    )
+    .await
+    .map_err(|_| Error::Timeout("tart rename"))??;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(Error::Tart(format!("rename failed: {stderr}")))
+    }
+}
+
 /// Pull an OCI image into tart's cache.
-async fn tart_pull(image: &str) -> Result<()> {
+pub(crate) async fn tart_pull(image: &str) -> Result<()> {
     let output = timeout(
         TART_PULL_TIMEOUT,
         Command::new("tart").args(["pull", image]).output(),
@@ -684,6 +732,7 @@ mod tests {
             forgejo_runner_version: "latest".to_string(),
             forgejo_runner_url: kuiper_agent_lib::forgejo_runner::DEFAULT_URL_TEMPLATE.to_string(),
             image_mappings: Vec::new(),
+            image_sources: HashMap::new(),
         }
     }
 

@@ -23,6 +23,7 @@ mod backend;
 mod config;
 mod error;
 mod host_checks;
+mod images;
 mod install;
 mod setup;
 mod ssh;

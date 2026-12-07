@@ -2,6 +2,7 @@
 
 use kuiper_agent_lib::runner_cache::RunnerCacheConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -118,6 +119,10 @@ pub struct TartConfig {
     /// Image mappings for label-based selection (first match wins)
     #[serde(default)]
     pub image_mappings: Vec<ImageMapping>,
+    /// OCI ref each local image is rebuilt from when the coordinator asks for an image update, by local image name.
+    /// OCI images are updated by pulling them and need no entry; local images without one can't be updated
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub image_sources: HashMap<String, String>,
 }
 
 impl TartConfig {
@@ -482,6 +487,26 @@ max_concurrent_vms = 1
         let tart: TartConfig = toml::from_str(toml).expect("Failed to parse config");
         assert_eq!(tart.max_macos_vms, 1);
         assert_eq!(tart.max_total_vms, 5);
+    }
+
+    #[test]
+    fn test_image_sources() {
+        let toml = r#"
+base_image = "macos-runner"
+
+[image_sources]
+"macos-runner" = "ghcr.io/org/macos-runner:latest"
+"#;
+        let tart: TartConfig = toml::from_str(toml).expect("Failed to parse config");
+        assert_eq!(
+            tart.image_sources["macos-runner"],
+            "ghcr.io/org/macos-runner:latest"
+        );
+
+        // optional, and left out of a written config when empty
+        let tart: TartConfig = toml::from_str("base_image = \"x\"").unwrap();
+        assert!(tart.image_sources.is_empty());
+        assert!(!toml::to_string(&tart).unwrap().contains("image_sources"));
     }
 
     #[test]

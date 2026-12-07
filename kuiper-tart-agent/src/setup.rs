@@ -195,6 +195,7 @@ pub fn blank_config(coordinator: config::CoordinatorConfig, tls: config::TlsConf
             forgejo_runner_version: "latest".to_string(),
             forgejo_runner_url: kuiper_agent_lib::forgejo_runner::DEFAULT_URL_TEMPLATE.to_string(),
             image_mappings: vec![],
+            image_sources: Default::default(),
         },
         cleanup: config::CleanupConfig::default(),
         reconnect: config::ReconnectConfig::default(),
