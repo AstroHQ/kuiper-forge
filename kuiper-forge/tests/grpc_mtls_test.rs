@@ -895,6 +895,7 @@ async fn test_image_update_over_agent_stream() {
                         name: "macos-15".to_string(),
                         success: false,
                         error: "pull failed: unauthorized".to_string(),
+                        skipped: false,
                     }],
                 })),
             })),

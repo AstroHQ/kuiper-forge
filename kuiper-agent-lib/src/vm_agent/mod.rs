@@ -724,6 +724,7 @@ impl<B: VmBackend> VmAgent<B> {
                 name,
                 success: result.is_ok(),
                 error: result.err().unwrap_or_default(),
+                skipped: false,
             });
         }
 
@@ -1061,6 +1062,7 @@ mod tests {
         runtime::RunnerCommand::UpdateImages(UpdateImagesCommand {
             command_id: id.into(),
             images: images.iter().map(|i| i.to_string()).collect(),
+            check_only: false,
         })
     }
 

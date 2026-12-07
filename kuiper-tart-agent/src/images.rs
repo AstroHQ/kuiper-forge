@@ -157,6 +157,7 @@ impl ImageUpdater {
                     updated_at: state.map_or(0, |s| s.updated_at),
                     last_error: state.map(|s| s.last_error.clone()).unwrap_or_default(),
                     updating: state.is_some_and(|s| s.updating),
+                    ..Default::default()
                 }
             })
             .collect()
