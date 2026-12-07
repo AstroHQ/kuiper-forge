@@ -98,6 +98,8 @@ defmodule KuiperCoordinator.ImageUpdates do
   check_only). Refuses like `send_update/2`; on an accepted ack returns `{:ok, command_id}`, so
   the caller can tell the check's UpdateImagesResult from an update's. What the check finds
   arrives in the agent's next AgentStatus (ImageInfo.update_available and the digests).
+  Every page following the agent hears `{:agent_event, id, {:image_check_sent, command_id}}`
+  first, so they all tell the check's result from an update's.
   """
   def send_check(agent_id, names \\ []), do: send_command(agent_id, names, true)
 
@@ -109,6 +111,11 @@ defmodule KuiperCoordinator.ImageUpdates do
       %{status: %AgentStatus{supports_image_updates: true}} ->
         command_id = Ecto.UUID.generate()
         cmd = %UpdateImagesCommand{command_id: command_id, images: names, check_only: check_only}
+        # Tell every open page about a check before it's sent, so whichever page sees its
+        # result reports it as a check, not as images updated
+        if check_only,
+          do: AgentRegistry.broadcast({:agent_event, agent_id, {:image_check_sent, command_id}})
+
         verb = if check_only, do: "check", else: "update"
         Logger.info("image #{verb} sent to #{agent_id} (#{describe(names)})")
 

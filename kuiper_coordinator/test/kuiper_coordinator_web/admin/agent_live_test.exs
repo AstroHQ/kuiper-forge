@@ -563,6 +563,49 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       refute has_element?(view, "#flash-info", "Images updated")
     end
 
+    test "a check's result on another open page isn't reported as images updated (F4)",
+         %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_tabs")
+
+      image_agent!("agent_tabs", %AgentStatus{
+        hostname: "agent_tabs",
+        supports_image_updates: true,
+        images: @digest_images
+      })
+
+      {:ok, clicker, _} = live(conn, ~p"/admin/agents/agent_tabs")
+      {:ok, watcher, _} = live(conn, ~p"/admin/agents/agent_tabs")
+
+      clicker |> element("#check-images") |> render_click()
+
+      assert_receive {:command,
+                      {:update_images, %UpdateImagesCommand{command_id: cid, check_only: true}}}
+
+      # the agent's answer reaches every subscribed page, as agent_server.ex broadcasts it
+      AgentRegistry.broadcast(
+        {:agent_event, "agent_tabs",
+         {:result,
+          %CommandResult{
+            command_id: cid,
+            success: true,
+            result:
+              {:update_images,
+               %UpdateImagesResult{
+                 images: [
+                   %ImageUpdate{name: "macos-15", success: true},
+                   %ImageUpdate{name: "macos-14", success: true}
+                 ]
+               }}
+          }}}
+      )
+
+      assert has_element?(clicker, "#flash-info", "Image check done")
+      # nothing was pulled, so the other page mustn't say images were updated
+      assert has_element?(watcher, "#flash-info", "Image check done")
+      refute has_element?(watcher, "#flash-info", "Images updated")
+    end
+
     test "an update result shows skipped images as already current", %{conn: conn} do
       alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
       agent!("agent_skip")

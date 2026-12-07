@@ -80,6 +80,12 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
     end
   end
 
+  def handle_info(
+        {:agent_event, id, {:image_check_sent, command_id}},
+        %{assigns: %{agent_id: id}} = socket
+      ),
+      do: {:noreply, update(socket, :checks, &MapSet.put(&1, command_id))}
+
   def handle_info({:agent_event, _, _}, socket), do: {:noreply, socket}
   def handle_info(_agent_change, socket), do: {:noreply, load(socket)}
 
@@ -111,6 +117,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
     socket =
       case ImageUpdates.send_check(socket.assigns.agent_id) do
         {:ok, command_id} ->
+          # :checks also gets command_id from the :image_check_sent broadcast; adding it here
+          # too keeps this page right however the two arrive
           socket
           |> update(:checks, &MapSet.put(&1, command_id))
           |> put_flash(:info, "Image check sent")
