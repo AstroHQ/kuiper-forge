@@ -104,6 +104,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
     end
   end
 
+  def handle_event("save_schedule", _params, socket), do: {:noreply, socket}
+
   def handle_event("revoke", _params, socket) do
     case Agents.revoke_agent(socket.assigns.agent_id) do
       :ok ->

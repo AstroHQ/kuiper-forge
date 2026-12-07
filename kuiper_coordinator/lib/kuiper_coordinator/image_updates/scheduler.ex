@@ -1,9 +1,11 @@
 defmodule KuiperCoordinator.ImageUpdates.Scheduler do
   @moduledoc """
   Checks the image-update schedules every minute and sends an update to each agent that is due.
-  A due agent that isn't connected, or doesn't support image updates, is skipped until its next
-  interval. A busy agent (already updating) isn't counted as run: it's tried again next tick. The send goes through `:image_update_sender` (a 1-arity fun of the agent id) so tests
-  can swap it.
+  A due agent that doesn't support image updates is skipped until its next interval. One that
+  isn't connected, is busy (already updating), or doesn't answer in time isn't counted as run:
+  it's tried again each tick, so an agent that reconnects gets its update within a minute.
+  Sends run concurrently, each capped at `:send_timeout_ms`, so one silent agent can't hold up
+  the others. The send is a 1-arity fun of the agent id (`:send`) so tests can swap it.
   """
   use GenServer
   require Logger
@@ -11,6 +13,8 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
   alias KuiperCoordinator.ImageUpdates
 
   @tick :timer.minutes(1)
+  # ImageUpdates.send_update waits up to 15s for the agent's ack
+  @send_timeout 20_000
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: opts[:name] || __MODULE__)
@@ -24,13 +28,18 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
 
   @doc "Runs one check now (tests, and the first tick)."
   def tick(server \\ __MODULE__, now \\ DateTime.utc_now()),
-    do: GenServer.call(server, {:tick, now})
+    do: GenServer.call(server, {:tick, now}, :infinity)
 
   @impl true
   def init(opts) do
     interval = Keyword.get(opts, :interval_ms, @tick)
     if interval, do: :timer.send_interval(interval, :tick)
-    {:ok, %{send: Keyword.get(opts, :send, &ImageUpdates.send_update/1)}}
+
+    {:ok,
+     %{
+       send: Keyword.get(opts, :send, &ImageUpdates.send_update/1),
+       send_timeout: Keyword.get(opts, :send_timeout_ms, @send_timeout)
+     }}
   end
 
   @impl true
@@ -42,20 +51,33 @@ defmodule KuiperCoordinator.ImageUpdates.Scheduler do
     {:noreply, state}
   end
 
+  # Not counted as run, so tried again next tick.
+  @retry [{:error, :busy}, {:error, :not_connected}, {:error, :timeout}]
+
   defp run_due(state, now) do
-    for s <- ImageUpdates.due(now) do
-      result = state.send.(s.agent_id)
+    due = ImageUpdates.due(now)
 
-      case result do
-        :ok ->
-          :ok
+    due
+    |> Task.async_stream(fn s -> state.send.(s.agent_id) end,
+      timeout: state.send_timeout,
+      on_timeout: :kill_task,
+      ordered: true,
+      max_concurrency: 16
+    )
+    |> Enum.zip(due)
+    |> Enum.map(fn {res, s} ->
+      result =
+        case res do
+          {:ok, r} -> r
+          {:exit, :timeout} -> {:error, :timeout}
+          {:exit, reason} -> {:error, {:exit, reason}}
+        end
 
-        other ->
-          Logger.warning("scheduled image update for #{s.agent_id} skipped: #{inspect(other)}")
-      end
+      if result != :ok,
+        do: Logger.warning("scheduled image update for #{s.agent_id} skipped: #{inspect(result)}")
 
-      if result != {:error, :busy}, do: {:ok, _} = ImageUpdates.mark_run(s, now)
+      if result not in @retry, do: {:ok, _} = ImageUpdates.mark_run(s, now)
       {s.agent_id, result}
-    end
+    end)
   end
 end

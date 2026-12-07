@@ -496,5 +496,13 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
 
       assert html =~ "must be greater than or equal to 1"
     end
+
+    test "a save_schedule event without params is ignored, not a crash", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+      render_hook(view, "save_schedule", %{})
+      assert render(view) =~ "image-schedule"
+      assert is_nil(ImageUpdates.get_schedule("agent_sched"))
+    end
   end
 end
