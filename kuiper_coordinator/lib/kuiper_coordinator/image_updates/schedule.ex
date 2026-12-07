@@ -19,9 +19,22 @@ defmodule KuiperCoordinator.ImageUpdates.Schedule do
     schedule
     |> cast(attrs, [:enabled, :interval_hours])
     |> validate_required([:enabled, :interval_hours])
+    |> reject_blank_interval(attrs)
     |> validate_number(:interval_hours,
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 24 * 30
     )
+  end
+
+  # Ecto casts a blank field to its default (24), which would save a schedule the admin didn't
+  # pick; a blank interval in the form is an error instead.
+  defp reject_blank_interval(changeset, attrs) do
+    value = Map.get(attrs, "interval_hours", Map.get(attrs, :interval_hours, :absent))
+
+    if is_binary(value) and String.trim(value) == "" do
+      add_error(changeset, :interval_hours, "can't be blank", validation: :required)
+    else
+      changeset
+    end
   end
 end

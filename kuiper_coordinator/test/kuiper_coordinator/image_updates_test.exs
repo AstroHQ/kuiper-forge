@@ -39,6 +39,14 @@ defmodule KuiperCoordinator.ImageUpdatesTest do
     assert {:error, _} = ImageUpdates.put_schedule("a1", %{interval_hours: 24 * 31}, @t0)
   end
 
+  test "an enabled schedule with an empty interval is an invalid changeset, not a crash" do
+    assert {:error, cs} =
+             ImageUpdates.put_schedule("a1", %{"enabled" => "true", "interval_hours" => ""}, @t0)
+
+    assert %{interval_hours: ["can't be blank"]} = errors_on(cs)
+    assert ImageUpdates.get_schedule("a1") == nil
+  end
+
   test "a run after downtime moves the next run an interval past now, not past the missed one" do
     {:ok, s} = ImageUpdates.put_schedule("a1", %{interval_hours: 1}, @t0)
     late = DateTime.add(@t0, 5, :hour)

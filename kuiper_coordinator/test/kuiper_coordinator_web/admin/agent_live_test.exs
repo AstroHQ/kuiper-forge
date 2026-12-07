@@ -371,15 +371,17 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     defp image_agent!(id, status) do
       test = self()
 
-      pid =
-        spawn_link(fn ->
-          :ok = AgentRegistry.register(id, %{hostname: id, agent_type: "tart", status: status})
-          send(test, :registered)
-          image_agent_loop(test)
-        end)
+      start_supervised!(
+        {Task,
+         fn ->
+           :ok = AgentRegistry.register(id, %{hostname: id, agent_type: "tart", status: status})
+           send(test, :registered)
+           image_agent_loop(test)
+         end},
+        id: {:image_agent, id}
+      )
 
       assert_receive :registered
-      on_exit(fn -> send(pid, :stop) end)
     end
 
     defp image_agent_loop(test) do
@@ -495,6 +497,32 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         |> render_submit()
 
       assert html =~ "must be greater than or equal to 1"
+    end
+
+    test "an enabled schedule with an empty interval shows an error, not a crash", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+
+      html =
+        view
+        |> form("#image-schedule", schedule: %{enabled: "true", interval_hours: ""})
+        |> render_submit()
+
+      assert html =~ "can&#39;t be blank"
+      assert is_nil(ImageUpdates.get_schedule("agent_sched"))
+    end
+
+    test "the page's schedule times follow scheduled runs without a reload", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, s} = ImageUpdates.put_schedule("agent_sched", %{interval_hours: 1})
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_sched")
+      refute html =~ "Last scheduled update"
+
+      {:ok, _} = ImageUpdates.mark_run(s, ~U[2026-12-07 15:00:00.000000Z])
+      send(view.pid, :refresh)
+      html = render(view)
+      assert html =~ "Last scheduled update 2026-12-07 15:00 UTC"
+      assert html =~ "Next update 2026-12-07 16:00 UTC"
     end
 
     test "a save_schedule event without params is ignored, not a crash", %{conn: conn} do

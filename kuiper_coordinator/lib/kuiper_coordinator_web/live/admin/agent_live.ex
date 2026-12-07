@@ -27,12 +27,13 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   end
 
   defp assign_schedule(socket, changeset \\ nil) do
-    schedule =
-      ImageUpdates.get_schedule(socket.assigns.agent_id) ||
-        %Schedule{agent_id: socket.assigns.agent_id, enabled: false}
-
+    schedule = current_schedule(socket.assigns.agent_id)
     changeset = changeset || Schedule.changeset(schedule, %{})
     assign(socket, schedule: schedule, schedule_form: to_form(changeset, as: :schedule))
+  end
+
+  defp current_schedule(agent_id) do
+    ImageUpdates.get_schedule(agent_id) || %Schedule{agent_id: agent_id, enabled: false}
   end
 
   defp load(socket) do
@@ -52,6 +53,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       failures: failures,
       images: ImageUpdates.images(agent.agent_id),
       images_supported?: ImageUpdates.supported?(agent.agent_id),
+      # the schedule's times follow scheduled runs; the form keeps any unsaved edits
+      schedule: current_schedule(agent.agent_id),
       performance: KuiperCoordinatorWeb.Admin.MetricsLive.agent_performance(agent.agent_id)
     )
   end

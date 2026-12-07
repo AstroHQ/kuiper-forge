@@ -27,6 +27,9 @@ defmodule KuiperCoordinator.ImageUpdates do
 
     changeset =
       cond do
+        not changeset.valid? ->
+          changeset
+
         not Ecto.Changeset.get_field(changeset, :enabled) ->
           Ecto.Changeset.put_change(changeset, :next_run_at, nil)
 
