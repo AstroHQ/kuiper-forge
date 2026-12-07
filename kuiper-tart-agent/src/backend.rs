@@ -648,8 +648,8 @@ pub(crate) async fn tart_pull(image: &str) -> Result<()> {
     }
 }
 
-/// Names of running local VMs (any owner).
-async fn tart_running_vms() -> Result<Vec<String>> {
+/// Local VMs (any owner), from `tart list --source local`.
+async fn tart_local_vms() -> Result<Vec<TartListEntry>> {
     let output = timeout(
         TART_COMMAND_TIMEOUT,
         Command::new("tart")
@@ -663,13 +663,23 @@ async fn tart_running_vms() -> Result<Vec<String>> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Tart(format!("list failed: {stderr}")));
     }
-    let entries: Vec<TartListEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|e| Error::Tart(format!("bad `tart list` output: {e}")))?;
-    Ok(entries
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| Error::Tart(format!("bad `tart list` output: {e}")))
+}
+
+/// Names of running local VMs (any owner).
+async fn tart_running_vms() -> Result<Vec<String>> {
+    Ok(tart_local_vms()
+        .await?
         .into_iter()
         .filter(|e| e.running)
         .map(|e| e.name)
         .collect())
+}
+
+/// Whether a local VM named `name` exists.
+pub(crate) async fn tart_vm_exists(name: &str) -> Result<bool> {
+    Ok(tart_local_vms().await?.iter().any(|e| e.name == name))
 }
 
 /// Guest OS of a VM, e.g. "darwin" or "linux".

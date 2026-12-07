@@ -33,6 +33,8 @@ pub trait Tart: Send + Sync + 'static {
     async fn rename(&self, from: &str, to: &str) -> Result<()>;
     /// `tart delete`
     async fn delete(&self, name: &str) -> Result<()>;
+    /// Whether a local VM named `name` exists (`tart list`)
+    async fn exists(&self, name: &str) -> Result<bool>;
 }
 
 /// The real tart CLI.
@@ -51,6 +53,9 @@ impl Tart for TartCli {
     }
     async fn delete(&self, name: &str) -> Result<()> {
         backend::tart_delete(name).await
+    }
+    async fn exists(&self, name: &str) -> Result<bool> {
+        backend::tart_vm_exists(name).await
     }
 }
 
@@ -221,9 +226,16 @@ impl ImageUpdater {
         result
     }
 
-    /// Move `staging` in as `name`, keeping the old image until the new one is in place.
+    /// Move `staging` in as `name`, keeping the old image until the new one is in place. When `name` is missing (a
+    /// swap stopped between its renames, or a new host) the staging clone goes straight in, and a leftover old copy
+    /// is only deleted once the new image is in place.
     async fn swap(&self, name: &str, staging: &str) -> Result<()> {
         let old = old_name(name);
+        if !self.tart.exists(name).await? {
+            self.tart.rename(staging, name).await?;
+            let _ = self.tart.delete(&old).await;
+            return Ok(());
+        }
         let _ = self.tart.delete(&old).await;
         self.tart.rename(name, &old).await?;
         if let Err(e) = self.tart.rename(staging, name).await {
@@ -313,6 +325,9 @@ mod tests {
                 return Err(Error::Tart(format!("no VM {name}")));
             }
             Ok(())
+        }
+        async fn exists(&self, name: &str) -> Result<bool> {
+            Ok(self.vms.lock().unwrap().contains(name))
         }
     }
 
@@ -444,5 +459,30 @@ mod tests {
         tart.fail.lock().unwrap().clear();
         updater.update("xcode").await.unwrap();
         assert!(updater.infos()[1].last_error.is_empty());
+    }
+
+    /// Found in review (Nye): a local image that's missing under its own name (an agent stopped between the two
+    /// renames of a swap, or a new host whose local image was never built) must still update from its source, and
+    /// the only remaining copy (`-kuiper-old`) must not be deleted first.
+    #[tokio::test]
+    async fn test_update_rebuilds_a_missing_local_image() {
+        // interrupted swap: only the old copy is left
+        let tart = FakeTart::with_vms(&["xcode-kuiper-old"]);
+        let images = updater(tart.clone());
+        let result = images.update("xcode").await;
+        assert!(
+            tart.vms().contains(&"xcode".to_string()),
+            "the image is gone after the update: vms {:?}, result {:?}, log {:?}",
+            tart.vms(),
+            result,
+            tart.log()
+        );
+        result.unwrap();
+
+        // new host: the local image was never built
+        let tart = FakeTart::with_vms(&[]);
+        let images = updater(tart.clone());
+        images.update("xcode").await.unwrap();
+        assert_eq!(tart.vms(), ["xcode"]);
     }
 }
