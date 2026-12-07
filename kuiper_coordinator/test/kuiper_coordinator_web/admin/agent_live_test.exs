@@ -362,4 +362,175 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
   end
 
   def store_mid_load(_, _, _, _), do: :ok
+
+  describe "images (#47)" do
+    alias Cirunner.Agent.{CommandAck, ImageInfo, UpdateImagesCommand}
+    alias KuiperCoordinator.ImageUpdates
+
+    # a connected agent that answers commands with an accepted ack and tells the test
+    defp image_agent!(id, status) do
+      test = self()
+
+      start_supervised!(
+        {Task,
+         fn ->
+           :ok = AgentRegistry.register(id, %{hostname: id, agent_type: "tart", status: status})
+           send(test, :registered)
+           image_agent_loop(test)
+         end},
+        id: {:image_agent, id}
+      )
+
+      assert_receive :registered
+    end
+
+    defp image_agent_loop(test) do
+      receive do
+        {:send_command, caller, ref, cid, payload} ->
+          send(test, {:command, payload})
+          send(caller, {ref, {:ack, %CommandAck{command_id: cid, accepted: true}}})
+          image_agent_loop(test)
+
+        :stop ->
+          :ok
+      end
+    end
+
+    @images [
+      %ImageInfo{
+        name: "macos-15",
+        source: "ghcr.io/astro/macos:15",
+        updated_at: 1_796_000_000
+      },
+      %ImageInfo{name: "local-dev", last_error: "disk full"}
+    ]
+
+    test "lists the agent's images and sends Update all / Update one", %{conn: conn} do
+      agent!("agent_img")
+
+      image_agent!("agent_img", %AgentStatus{
+        hostname: "agent_img",
+        supports_image_updates: true,
+        images: @images
+      })
+
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_img")
+      assert html =~ "macos-15"
+      assert html =~ "ghcr.io/astro/macos:15"
+      assert html =~ "2026-11-30 00:53 UTC"
+      assert html =~ "disk full"
+      # a local image with no source can't be updated
+      refute has_element?(view, "#update-image-local-dev")
+
+      assert view |> element("#update-images-all") |> render_click() =~ "Image update sent"
+      assert_receive {:command, {:update_images, %UpdateImagesCommand{images: []}}}
+
+      view |> element("#update-image-macos-15") |> render_click()
+      assert_receive {:command, {:update_images, %UpdateImagesCommand{images: ["macos-15"]}}}
+    end
+
+    test "an UpdateImagesResult shows which images updated and which failed", %{conn: conn} do
+      alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
+      agent!("agent_res")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_res")
+
+      result = fn images, success, error ->
+        {:agent_event, "agent_res",
+         {:result,
+          %CommandResult{
+            command_id: "c1",
+            success: success,
+            error: error,
+            result: {:update_images, %UpdateImagesResult{images: images}}
+          }}}
+      end
+
+      send(view.pid, result.([%ImageUpdate{name: "macos-15", success: true}], true, ""))
+      assert render(view) =~ "Images updated: macos-15"
+
+      send(
+        view.pid,
+        result.(
+          [
+            %ImageUpdate{name: "macos-15", success: true},
+            %ImageUpdate{name: "macos-14", success: false, error: "pull failed"}
+          ],
+          false,
+          "macos-14: pull failed"
+        )
+      )
+
+      assert render(view) =~ "macos-14: pull failed"
+    end
+
+    test "an agent without image-update support says so and has no buttons", %{conn: conn} do
+      agent!("agent_old")
+      image_agent!("agent_old", %AgentStatus{hostname: "agent_old"})
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_old")
+      assert html =~ "doesn&#39;t support image updates"
+      refute has_element?(view, "#update-images-all")
+    end
+
+    test "the schedule form saves an interval, and can be switched off", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+
+      html =
+        view
+        |> form("#image-schedule", schedule: %{enabled: "true", interval_hours: "12"})
+        |> render_submit()
+
+      assert html =~ "Schedule saved"
+
+      assert %{enabled: true, interval_hours: 12, next_run_at: %DateTime{}} =
+               ImageUpdates.get_schedule("agent_sched")
+
+      view
+      |> form("#image-schedule", schedule: %{enabled: "false", interval_hours: "12"})
+      |> render_submit()
+
+      assert %{enabled: false, next_run_at: nil} = ImageUpdates.get_schedule("agent_sched")
+
+      html =
+        view
+        |> form("#image-schedule", schedule: %{enabled: "true", interval_hours: "0"})
+        |> render_submit()
+
+      assert html =~ "must be greater than or equal to 1"
+    end
+
+    test "an enabled schedule with an empty interval shows an error, not a crash", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+
+      html =
+        view
+        |> form("#image-schedule", schedule: %{enabled: "true", interval_hours: ""})
+        |> render_submit()
+
+      assert html =~ "can&#39;t be blank"
+      assert is_nil(ImageUpdates.get_schedule("agent_sched"))
+    end
+
+    test "the page's schedule times follow scheduled runs without a reload", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, s} = ImageUpdates.put_schedule("agent_sched", %{interval_hours: 1})
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_sched")
+      refute html =~ "Last scheduled update"
+
+      {:ok, _} = ImageUpdates.mark_run(s, ~U[2026-12-07 15:00:00.000000Z])
+      send(view.pid, :refresh)
+      html = render(view)
+      assert html =~ "Last scheduled update 2026-12-07 15:00 UTC"
+      assert html =~ "Next update 2026-12-07 16:00 UTC"
+    end
+
+    test "a save_schedule event without params is ignored, not a crash", %{conn: conn} do
+      agent!("agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+      render_hook(view, "save_schedule", %{})
+      assert render(view) =~ "image-schedule"
+      assert is_nil(ImageUpdates.get_schedule("agent_sched"))
+    end
+  end
 end

@@ -3,11 +3,14 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   Agent detail (parity UI4): registration, live limits, label split, this agent's runners,
   revoke, and the availability switch (#40: DB first, then scheduling via PubSub; running
   runners finish), its last 25 failures (#33) and its last 7 days of runs (#67, the
-  metrics page's numbers). Unknown agents are a 404.
+  metrics page's numbers), and its VM images with Update buttons and an update schedule (#47).
+  Unknown agents are a 404.
   """
   use KuiperCoordinatorWeb, :live_view
 
-  alias KuiperCoordinator.{AgentFailures, AgentRegistry, Agents, Runners}
+  alias Cirunner.Agent.CommandResult
+  alias KuiperCoordinator.{AgentFailures, AgentRegistry, Agents, ImageUpdates, Runners}
+  alias KuiperCoordinator.ImageUpdates.Schedule
   alias KuiperCoordinator.Admin.Dashboard
   alias KuiperCoordinatorWeb.Admin.NotFound
 
@@ -20,7 +23,17 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       :timer.send_interval(@refresh_ms, :refresh)
     end
 
-    {:ok, socket |> assign(agent_id: agent_id) |> load()}
+    {:ok, socket |> assign(agent_id: agent_id) |> load() |> assign_schedule()}
+  end
+
+  defp assign_schedule(socket, changeset \\ nil) do
+    schedule = current_schedule(socket.assigns.agent_id)
+    changeset = changeset || Schedule.changeset(schedule, %{})
+    assign(socket, schedule: schedule, schedule_form: to_form(changeset, as: :schedule))
+  end
+
+  defp current_schedule(agent_id) do
+    ImageUpdates.get_schedule(agent_id) || %Schedule{agent_id: agent_id, enabled: false}
   end
 
   defp load(socket) do
@@ -38,6 +51,10 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       agent: Dashboard.agent_summary(agent, connected, runners),
       runners: runners,
       failures: failures,
+      images: ImageUpdates.images(agent.agent_id),
+      images_supported?: ImageUpdates.supported?(agent.agent_id),
+      # the schedule's times follow scheduled runs; the form keeps any unsaved edits
+      schedule: current_schedule(agent.agent_id),
       performance: KuiperCoordinatorWeb.Admin.MetricsLive.agent_performance(agent.agent_id)
     )
   end
@@ -45,6 +62,14 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
   @impl true
   def handle_info(:refresh, socket), do: {:noreply, load(socket)}
   def handle_info({:agent_status, _, _}, socket), do: {:noreply, socket}
+
+  def handle_info(
+        {:agent_event, id, {:result, %CommandResult{result: {:update_images, r}} = result}},
+        %{assigns: %{agent_id: id}} = socket
+      ) do
+    {:noreply, socket |> put_flash(update_flash(result, r)) |> load()}
+  end
+
   def handle_info({:agent_event, _, _}, socket), do: {:noreply, socket}
   def handle_info(_agent_change, socket), do: {:noreply, load(socket)}
 
@@ -59,6 +84,31 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
     {:noreply, load(socket)}
   end
 
+  def handle_event("update_images", params, socket) do
+    names = if name = params["name"], do: [name], else: []
+
+    socket =
+      case ImageUpdates.send_update(socket.assigns.agent_id, names) do
+        :ok -> put_flash(socket, :info, "Image update sent")
+        {:error, :busy} -> put_flash(socket, :error, "The agent is already updating its images")
+        {:error, reason} -> put_flash(socket, :error, "Image update not sent: #{reason(reason)}")
+      end
+
+    {:noreply, load(socket)}
+  end
+
+  def handle_event("save_schedule", %{"schedule" => params}, socket) do
+    case ImageUpdates.put_schedule(socket.assigns.agent_id, params) do
+      {:ok, _} ->
+        {:noreply, socket |> put_flash(:info, "Schedule saved") |> assign_schedule()}
+
+      {:error, changeset} ->
+        {:noreply, assign_schedule(socket, Map.put(changeset, :action, :validate))}
+    end
+  end
+
+  def handle_event("save_schedule", _params, socket), do: {:noreply, socket}
+
   def handle_event("revoke", _params, socket) do
     case Agents.revoke_agent(socket.assigns.agent_id) do
       :ok ->
@@ -70,6 +120,49 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
       {:error, :not_found} ->
         {:noreply, socket |> put_flash(:error, "Agent not found") |> load()}
     end
+  end
+
+  defp reason(:not_connected), do: "the agent isn't connected"
+  defp reason(:unsupported), do: "the agent doesn't support image updates"
+  defp reason(:timeout), do: "the agent didn't answer"
+  defp reason(:disconnected), do: "the agent disconnected"
+  defp reason(:refused), do: "the agent turned it down without saying why"
+  defp reason(other), do: to_string(other)
+
+  defp update_flash(%CommandResult{success: false, error: error}, _),
+    do: {:error, "Image update failed: #{error}"}
+
+  defp update_flash(_, %{images: images}) do
+    failed = for i <- images, !i.success, do: "#{i.name}: #{i.error}"
+    updated = for i <- images, i.success, do: i.name
+
+    case failed do
+      [] ->
+        {:info,
+         "Images updated: #{if updated == [], do: "nothing to update", else: Enum.join(updated, ", ")}"}
+
+      _ ->
+        {:error, "Image update failed for " <> Enum.join(failed, "; ")}
+    end
+  end
+
+  defp put_flash(socket, {kind, msg}), do: put_flash(socket, kind, msg)
+
+  defp updated_at(0), do: "-"
+
+  defp updated_at(unix),
+    do: unix |> DateTime.from_unix!() |> Calendar.strftime("%Y-%m-%d %H:%M UTC")
+
+  defp state_badge(assigns) do
+    ~H"""
+    <span :if={@image.updating} class="badge badge-info badge-sm">Updating</span>
+    <span :if={!@image.updating and @image.last_error != ""} class="badge badge-error badge-sm">
+      Failed
+    </span>
+    <span :if={!@image.updating and @image.last_error == ""} class="badge badge-ghost badge-sm">
+      Idle
+    </span>
+    """
   end
 
   @impl true
@@ -192,6 +285,85 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLive do
               </tr>
             </tbody>
           </table>
+        </div>
+      </section>
+
+      <section class="card bg-base-200" id="images">
+        <div class="card-body">
+          <h2 class="card-title">
+            Images
+            <button
+              :if={@images_supported? and Enum.any?(@images, &(&1.source != ""))}
+              id="update-images-all"
+              class="btn btn-sm btn-primary ml-auto"
+              phx-click="update_images"
+              data-confirm="Pull every updatable image on this agent now? Running VMs aren't touched."
+            >
+              Update all
+            </button>
+          </h2>
+          <p :if={!@agent.online?} class="opacity-60">Reported when the agent is connected.</p>
+          <p :if={@agent.online? and !@images_supported?} class="opacity-60">
+            This agent doesn't support image updates. Update the agent to manage its images here.
+          </p>
+          <p :if={@images_supported? and @images == []} class="opacity-60">
+            The agent reported no images.
+          </p>
+          <table :if={@images != []} class="table table-sm" id="image-list">
+            <thead>
+              <tr>
+                <th>Image</th><th>Source</th><th>Updated</th><th>State</th><th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr :for={i <- @images} id={"image-#{i.name}"}>
+                <td>{i.name}</td>
+                <td class="font-mono text-xs">{if i.source == "", do: "-", else: i.source}</td>
+                <td>{updated_at(i.updated_at)}</td>
+                <td>
+                  <.state_badge image={i} />
+                  <div :if={i.last_error != ""} class="text-xs text-error">{i.last_error}</div>
+                </td>
+                <td>
+                  <button
+                    :if={@images_supported? and i.source != ""}
+                    id={"update-image-#{i.name}"}
+                    class="btn btn-xs"
+                    phx-click="update_images"
+                    phx-value-name={i.name}
+                    disabled={i.updating}
+                  >
+                    Update
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <.form
+            for={@schedule_form}
+            id="image-schedule"
+            phx-submit="save_schedule"
+            class="flex flex-wrap items-end gap-3 mt-2"
+          >
+            <.input field={@schedule_form[:enabled]} type="checkbox" label="Update on a schedule" />
+            <.input
+              field={@schedule_form[:interval_hours]}
+              type="number"
+              label="Every (hours)"
+              min="1"
+              max="720"
+            />
+            <button class="btn btn-sm">Save</button>
+          </.form>
+          <p class="text-xs opacity-60" id="image-schedule-status">
+            <span :if={@schedule.enabled and @schedule.next_run_at}>
+              Next update {Calendar.strftime(@schedule.next_run_at, "%Y-%m-%d %H:%M UTC")}.
+            </span>
+            <span :if={@schedule.last_run_at}>
+              Last scheduled update {Calendar.strftime(@schedule.last_run_at, "%Y-%m-%d %H:%M UTC")}.
+            </span>
+          </p>
         </div>
       </section>
 

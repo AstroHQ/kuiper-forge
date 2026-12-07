@@ -29,6 +29,7 @@ defmodule KuiperCoordinator.Application do
         [
           fleet_child(),
           KuiperCoordinator.AgentUpdates.child(),
+          KuiperCoordinator.ImageUpdates.Scheduler.child(),
           # Start to serve requests, typically the last entry
           KuiperCoordinatorWeb.Endpoint
         ]

@@ -50,5 +50,8 @@ config :kuiper_coordinator, KuiperCoordinator.Vault,
 
 config :kuiper_coordinator, validate_forges_on_save: false, fleet_loader: false
 
+# The image-update scheduler (#47) is started by the tests that need it.
+config :kuiper_coordinator, image_update_scheduler: false
+
 # Cheap Argon2 in tests (production uses the library defaults, Argon2id)
 config :argon2_elixir, t_cost: 1, m_cost: 8
