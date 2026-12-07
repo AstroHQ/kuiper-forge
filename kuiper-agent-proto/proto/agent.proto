@@ -107,6 +107,9 @@ message AgentStatus {
     // The agent acts on UpdateImagesCommand. False from older agents and from agents whose backend can't update
     // images, so the coordinator never sends them one
     bool supports_image_updates = 14;
+    // The agent honors UpdateImagesCommand.check_only (looks up digests, pulls nothing). False from agents that
+    // predate it, which would run a check as a full update, so the coordinator never sends them a check
+    bool supports_image_checks = 15;
 }
 
 // One image an agent creates runners from
@@ -118,6 +121,15 @@ message ImageInfo {
     int64 updated_at = 3;    // Unix seconds of this agent run's last successful update, 0 if none yet
     string last_error = 4;   // why the last update failed, empty if it didn't
     bool updating = 5;       // an update of this image is running now
+    // Manifest digest ("sha256:...") of the source the image was last pulled or built from. Empty when unknown: not
+    // pulled yet, or a local image built before the agent recorded digests (its next update rebuilds it)
+    string current_digest = 6;
+    // The registry's digest for the source at the last check. Empty when not checked yet in this agent run
+    string latest_digest = 7;
+    // latest_digest is set and differs from current_digest (an unknown current_digest counts as different)
+    bool update_available = 8;
+    int64 checked_at = 9;    // Unix seconds of the last successful check, 0 if none yet
+    string check_error = 10; // why the last check failed, empty if it didn't
 }
 
 // A host-wide VM limit, e.g. tart's macOS guest limit
@@ -220,6 +232,9 @@ message ImageUpdate {
     string name = 1;
     bool success = 2;
     string error = 3;
+    // The image was already current (its source's digest hadn't changed), so nothing was pulled, cloned or swapped.
+    // Always false for a check_only command
+    bool skipped = 4;
 }
 
 message Pong {}
@@ -263,12 +278,16 @@ message DestroyRunnerCommand {
 }
 
 // Refresh images from their sources: pull an OCI image, or pull a local image's source and swap a fresh clone in once
-// no runner is being cloned from it. Acked at once (rejected if an update is already running), then answered with a
+// no runner is being cloned from it. An image whose source digest hasn't changed is skipped (ImageUpdate.skipped). Acked at once (rejected if an update is already running), then answered with a
 // CommandResult carrying UpdateImagesResult when every image is done
 message UpdateImagesCommand {
     string command_id = 1;
     // Names from AgentStatus.images to update. Empty: every image that has a source
     repeated string images = 2;
+    // Only check each image's source for a new digest (ImageInfo.latest_digest, update_available); pull nothing.
+    // Without it, each image is checked first and skipped when it's already current. Only sent to agents with
+    // AgentStatus.supports_image_checks
+    bool check_only = 3;
 }
 
 message Ping {}

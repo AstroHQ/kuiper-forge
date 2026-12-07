@@ -325,6 +325,7 @@ async fn test_agent_service_requires_mtls_grpc_only_mode() {
             runner_kinds: vec![],
             images: vec![],
             supports_image_updates: false,
+            supports_image_checks: false,
         })),
     })
     .await
@@ -411,6 +412,7 @@ async fn test_agent_service_requires_mtls_webhook_mode() {
             runner_kinds: vec![],
             images: vec![],
             supports_image_updates: false,
+            supports_image_checks: false,
         })),
     })
     .await
@@ -783,6 +785,7 @@ async fn connect_with_version(
             runner_kinds: vec![],
             images: vec![],
             supports_image_updates: false,
+            supports_image_checks: false,
         })),
     })
     .await
@@ -895,6 +898,7 @@ async fn test_image_update_over_agent_stream() {
                         name: "macos-15".to_string(),
                         success: false,
                         error: "pull failed: unauthorized".to_string(),
+                        skipped: false,
                     }],
                 })),
             })),

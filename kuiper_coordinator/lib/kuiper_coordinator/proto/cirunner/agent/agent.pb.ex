@@ -120,6 +120,7 @@ defmodule Cirunner.Agent.AgentStatus do
   field :runner_kinds, 12, repeated: true, type: :string, json_name: "runnerKinds"
   field :images, 13, repeated: true, type: Cirunner.Agent.ImageInfo
   field :supports_image_updates, 14, type: :bool, json_name: "supportsImageUpdates"
+  field :supports_image_checks, 15, type: :bool, json_name: "supportsImageChecks"
 end
 
 defmodule Cirunner.Agent.ImageInfo do
@@ -135,6 +136,11 @@ defmodule Cirunner.Agent.ImageInfo do
   field :updated_at, 3, type: :int64, json_name: "updatedAt"
   field :last_error, 4, type: :string, json_name: "lastError"
   field :updating, 5, type: :bool
+  field :current_digest, 6, type: :string, json_name: "currentDigest"
+  field :latest_digest, 7, type: :string, json_name: "latestDigest"
+  field :update_available, 8, type: :bool, json_name: "updateAvailable"
+  field :checked_at, 9, type: :int64, json_name: "checkedAt"
+  field :check_error, 10, type: :string, json_name: "checkError"
 end
 
 defmodule Cirunner.Agent.CapacityLimit do
@@ -318,6 +324,7 @@ defmodule Cirunner.Agent.ImageUpdate do
   field :name, 1, type: :string
   field :success, 2, type: :bool
   field :error, 3, type: :string
+  field :skipped, 4, type: :bool
 end
 
 defmodule Cirunner.Agent.Pong do
@@ -411,6 +418,7 @@ defmodule Cirunner.Agent.UpdateImagesCommand do
 
   field :command_id, 1, type: :string, json_name: "commandId"
   field :images, 2, repeated: true, type: :string
+  field :check_only, 3, type: :bool, json_name: "checkOnly"
 end
 
 defmodule Cirunner.Agent.Ping do

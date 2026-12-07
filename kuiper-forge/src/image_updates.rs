@@ -225,6 +225,7 @@ pub async fn send_update(
         payload: Some(CoordinatorPayload::UpdateImages(UpdateImagesCommand {
             command_id: command_id.clone(),
             images: names,
+            check_only: false,
         })),
     };
     let reply = registry
@@ -617,6 +618,7 @@ mod tests {
                         name: "macos-15".into(),
                         success: false,
                         error: "pull failed".into(),
+                        skipped: false,
                     }],
                 },
             )

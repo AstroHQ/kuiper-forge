@@ -21,6 +21,10 @@ pub enum Error {
     #[error("Tart CLI error: {0}")]
     Tart(String),
 
+    /// Couldn't look up an image's digest in its registry.
+    #[error("Registry error: {0}")]
+    Registry(String),
+
     /// SSH connection error.
     #[error("SSH error: {0}")]
     Ssh(String),

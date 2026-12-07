@@ -272,11 +272,13 @@ mod tests {
                         name: "macos-sequoia-xcode".into(),
                         success: true,
                         error: String::new(),
+                        skipped: false,
                     },
                     ImageUpdate {
                         name: "macos-runner-base".into(),
                         success: false,
                         error: "pull failed: unauthorized".into(),
+                        skipped: false,
                     },
                 ],
             }),
