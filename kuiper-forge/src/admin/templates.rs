@@ -228,8 +228,12 @@ pub struct ImagesView {
     pub online: bool,
     /// The agent reports `supports_image_updates`
     pub supported: bool,
+    /// The agent reports `supports_image_checks`, so Check now is offered
+    pub checks_supported: bool,
     pub images: Vec<ImageRow>,
     pub last_result: Option<ImageResultView>,
+    /// The agent's last finished Check now
+    pub last_check: Option<ImageResultView>,
     pub schedule: ImageScheduleView,
     /// Result of the action that redirected here
     pub notice: Option<ImagesNotice>,
@@ -244,6 +248,68 @@ pub struct ImageRow {
     /// Last successful update by this agent
     pub updated_at: Option<DateTime<Utc>>,
     pub last_error: String,
+    /// Digest the image was built from, empty when unknown
+    pub current_digest: String,
+    /// Digest the source has now, as of the last check
+    pub latest_digest: String,
+    /// The last check found the source changed since the image was built
+    pub update_available: bool,
+    /// When the source was last checked, None if never
+    pub checked_at: Option<DateTime<Utc>>,
+    /// Why the last check failed, empty when it didn't
+    pub check_error: String,
+}
+
+impl ImageRow {
+    /// How the image's last digest check came out, for its badge.
+    pub fn check_state(&self) -> &'static str {
+        if !self.check_error.is_empty() {
+            "Check failed"
+        } else if self.update_available {
+            "Update available"
+        } else if self.checked_at.is_some() {
+            "Up to date"
+        } else {
+            "Not checked"
+        }
+    }
+
+    /// The badge's data-status for [`Self::check_state`]: bad, warn, ok, or none
+    pub fn check_status(&self) -> &'static str {
+        match self.check_state() {
+            "Check failed" => "bad",
+            "Update available" => "warn",
+            "Up to date" => "ok",
+            _ => "",
+        }
+    }
+
+    pub fn current_short(&self) -> &str {
+        short_digest(&self.current_digest)
+    }
+
+    pub fn latest_short(&self) -> &str {
+        short_digest(&self.latest_digest)
+    }
+}
+
+impl ImagesView {
+    /// Images the last check found an update for.
+    pub fn updates_available(&self) -> usize {
+        self.images
+            .iter()
+            .filter(|i| i.check_error.is_empty() && i.update_available)
+            .count()
+    }
+}
+
+/// The first 12 hex digits of a digest ("sha256:0123…" -> "0123456789ab"), "-" when empty.
+pub fn short_digest(digest: &str) -> &str {
+    let hex = digest.split_once(':').map_or(digest, |(_, hex)| hex);
+    match hex {
+        "" => "-",
+        hex => hex.get(..12).unwrap_or(hex),
+    }
 }
 
 /// The agent's last finished image update

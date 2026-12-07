@@ -6,6 +6,7 @@ use crate::admin::routes::check_auth;
 use crate::admin::templates::{
     ImageResultView, ImageRow, ImageScheduleView, ImagesNotice, ImagesView,
 };
+use crate::agent_registry::ImageUpdateReport;
 use crate::image_updates::{self, DEFAULT_INTERVAL_HOURS, SendError};
 use axum::{
     Form,
@@ -39,6 +40,7 @@ pub(crate) async fn images_view(
     ImagesView {
         online,
         supported: live.supported,
+        checks_supported: live.checks_supported,
         images: live
             .images
             .into_iter()
@@ -50,14 +52,17 @@ pub(crate) async fn images_view(
                 source: i.source,
                 updating: i.updating,
                 last_error: i.last_error,
+                checked_at: (i.checked_at > 0)
+                    .then(|| DateTime::<Utc>::from_timestamp(i.checked_at, 0))
+                    .flatten(),
+                current_digest: i.current_digest,
+                latest_digest: i.latest_digest,
+                update_available: i.update_available,
+                check_error: i.check_error,
             })
             .collect(),
-        last_result: live.last_result.map(|r| ImageResultView {
-            finished_at: r.finished_at,
-            success: r.success && r.images.iter().all(|i| i.success),
-            error: r.error,
-            images: r.images,
-        }),
+        last_result: live.last_result.map(result_view),
+        last_check: live.last_check.map(result_view),
         schedule: match schedule {
             Some(s) => ImageScheduleView {
                 enabled: s.enabled,
@@ -76,6 +81,15 @@ pub(crate) async fn images_view(
     }
 }
 
+fn result_view(r: ImageUpdateReport) -> ImageResultView {
+    ImageResultView {
+        finished_at: r.finished_at,
+        success: r.success && r.images.iter().all(|i| i.success),
+        error: r.error,
+        images: r.images,
+    }
+}
+
 impl ImagesNotice {
     /// The message for an `images=<code>` redirect. Unknown codes show nothing.
     pub fn from_code(code: &str) -> Option<Self> {
@@ -84,16 +98,27 @@ impl ImagesNotice {
                 "Image update sent. The agent pulls in the background; refresh to see progress.",
                 false,
             ),
-            "busy" => ("The agent is already updating its images.", true),
+            "busy" => (
+                "The agent is already checking or updating its images.",
+                true,
+            ),
             "offline" => ("The agent isn't connected.", true),
             "unsupported" => (
                 "This agent can't update its images. Update the agent first.",
+                true,
+            ),
+            "check_unsupported" => (
+                "This agent version can't check its images without pulling them. Update the agent to use Check now.",
                 true,
             ),
             "timeout" => ("The agent didn't answer in time.", true),
             "failed" => (
                 "The agent refused the image update. See the coordinator log.",
                 true,
+            ),
+            "check_sent" => (
+                "Image check sent. Nothing is pulled; refresh in a moment to see what it found.",
+                false,
             ),
             "schedule_saved" => ("Schedule saved.", false),
             _ => return None,
@@ -102,12 +127,14 @@ impl ImagesNotice {
     }
 }
 
-fn notice_code(result: &Result<(), SendError>) -> &'static str {
+fn notice_code(result: &Result<(), SendError>, check: bool) -> &'static str {
     match result {
+        Ok(()) if check => "check_sent",
         Ok(()) => "sent",
         Err(SendError::Busy) => "busy",
         Err(SendError::NotConnected) => "offline",
         Err(SendError::Unsupported) => "unsupported",
+        Err(SendError::ChecksUnsupported) => "check_unsupported",
         Err(SendError::Timeout) => "timeout",
         Err(SendError::Failed(_)) => "failed",
     }
@@ -147,7 +174,26 @@ pub(crate) async fn update_images(
         result = %match &result { Ok(()) => "sent".to_owned(), Err(e) => e.to_string() },
         "Image update requested from admin UI"
     );
-    back_to_agent(&agent_id, notice_code(&result))
+    back_to_agent(&agent_id, notice_code(&result, false))
+}
+
+/// Tell the agent to check whether its images' sources have changed (Check now). Nothing is pulled.
+pub(crate) async fn check_images(
+    State(state): State<Arc<AdminState>>,
+    jar: CookieJar,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let Some(session) = check_auth(&state, &jar).await else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let result = image_updates::send_check(&state.agent_registry, &agent_id, Vec::new()).await;
+    info!(
+        agent_id = %agent_id,
+        by = %session.username,
+        result = %match &result { Ok(()) => "sent".to_owned(), Err(e) => e.to_string() },
+        "Image check requested from admin UI"
+    );
+    back_to_agent(&agent_id, notice_code(&result, true))
 }
 
 /// Schedule form data.
@@ -240,6 +286,7 @@ mod tests {
         ImagesView {
             online: true,
             supported: true,
+            checks_supported: true,
             images: vec![
                 ImageRow {
                     name: "macos-sequoia-xcode".into(),
@@ -247,6 +294,11 @@ mod tests {
                     updating: true,
                     updated_at: Some(t("2026-12-06T03:00:00Z")),
                     last_error: String::new(),
+                    current_digest: "sha256:0123456789abcdef0123".into(),
+                    latest_digest: "sha256:fedcba9876543210fedc".into(),
+                    update_available: true,
+                    checked_at: Some(t("2026-12-07T08:00:00Z")),
+                    check_error: String::new(),
                 },
                 ImageRow {
                     name: "macos-runner-base".into(),
@@ -254,6 +306,11 @@ mod tests {
                     updating: false,
                     updated_at: None,
                     last_error: "pull failed: unauthorized".into(),
+                    current_digest: String::new(),
+                    latest_digest: String::new(),
+                    update_available: false,
+                    checked_at: Some(t("2026-12-07T08:00:00Z")),
+                    check_error: "registry: 401 unauthorized".into(),
                 },
                 ImageRow {
                     name: "scratch-local".into(),
@@ -261,6 +318,35 @@ mod tests {
                     updating: false,
                     updated_at: None,
                     last_error: String::new(),
+                    current_digest: String::new(),
+                    latest_digest: String::new(),
+                    update_available: false,
+                    checked_at: None,
+                    check_error: String::new(),
+                },
+                ImageRow {
+                    name: "macos-tahoe".into(),
+                    source: "ghcr.io/cirruslabs/macos-tahoe-base:latest".into(),
+                    updating: false,
+                    updated_at: None,
+                    last_error: String::new(),
+                    current_digest: "sha256:aaaabbbbccccdddd".into(),
+                    latest_digest: "sha256:aaaabbbbccccdddd".into(),
+                    update_available: false,
+                    checked_at: Some(t("2026-12-07T08:00:00Z")),
+                    check_error: String::new(),
+                },
+                ImageRow {
+                    name: "macos-fresh".into(),
+                    source: "ghcr.io/cirruslabs/macos-fresh:latest".into(),
+                    updating: false,
+                    updated_at: None,
+                    last_error: String::new(),
+                    current_digest: String::new(),
+                    latest_digest: String::new(),
+                    update_available: false,
+                    checked_at: None,
+                    check_error: String::new(),
                 },
             ],
             last_result: Some(ImageResultView {
@@ -280,7 +366,24 @@ mod tests {
                         error: "pull failed: unauthorized".into(),
                         skipped: false,
                     },
+                    ImageUpdate {
+                        name: "macos-tahoe".into(),
+                        success: true,
+                        error: String::new(),
+                        skipped: true,
+                    },
                 ],
+            }),
+            last_check: Some(ImageResultView {
+                finished_at: t("2026-12-07T08:00:00Z"),
+                success: false,
+                error: String::new(),
+                images: vec![ImageUpdate {
+                    name: "macos-runner-base".into(),
+                    success: false,
+                    error: "registry: 401 unauthorized".into(),
+                    skipped: false,
+                }],
             }),
             schedule: ImageScheduleView {
                 enabled: true,
@@ -298,7 +401,7 @@ mod tests {
         assert!(html.contains("Image update sent."));
         assert!(html.contains("ghcr.io/cirruslabs/macos-sequoia-xcode:latest"));
         // one Update per updatable image, plus Update all
-        assert_eq!(html.matches(r#"name="image" value="#).count(), 2);
+        assert_eq!(html.matches(r#"name="image" value="#).count(), 4);
         assert!(html.contains("Update all now"));
         assert!(html.contains("local only, not updatable"));
         assert!(html.contains("macos-runner-base: pull failed: unauthorized"));
@@ -319,16 +422,67 @@ mod tests {
     }
 
     #[test]
+    fn test_images_card_digest_check() {
+        let html = page(sample());
+        // each sourced image's check, short digests, and the header count
+        assert!(html.contains("Update available"));
+        assert!(html.contains("0123456789ab &rarr; fedcba987654"));
+        assert!(html.contains("Check failed"));
+        assert!(html.contains("registry: 401 unauthorized"));
+        assert!(html.contains("Up to date"));
+        assert!(html.contains("aaaabbbbcccc"));
+        assert!(html.contains("Not checked"));
+        assert!(html.contains("1 update available"));
+        // Check now, and the schedule skipping unchanged images
+        assert!(html.contains("/admin/agents/tart-0f3c/images/check"));
+        assert!(html.contains("Check now"));
+        assert!(html.contains("macos-tahoe: already current"));
+        assert!(html.contains("macos-sequoia-xcode: updated"));
+        assert!(html.contains("Last check"));
+        assert!(html.contains("Update changed images every"));
+
+        let html = page(ImagesView {
+            notice: ImagesNotice::from_code("check_sent"),
+            ..sample()
+        });
+        assert!(html.contains("Image check sent."));
+
+        // agent from before check_only: Update still offered, Check now isn't
+        let html = page(ImagesView {
+            checks_supported: false,
+            ..sample()
+        });
+        assert!(html.contains("Update all now"));
+        assert!(!html.contains("/images/check"));
+        assert!(html.contains("Update the agent to use Check now"));
+
+        // nothing to update: no header count
+        let mut quiet = sample();
+        quiet.images.retain(|i| !i.update_available);
+        assert!(!page(quiet).contains("images-available"));
+    }
+
+    #[test]
+    fn test_short_digest() {
+        use crate::admin::templates::short_digest;
+        assert_eq!(short_digest("sha256:0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_digest("0123"), "0123");
+        assert_eq!(short_digest(""), "-");
+    }
+
+    #[test]
     fn test_notice_codes() {
-        assert_eq!(notice_code(&Ok(())), "sent");
+        assert_eq!(notice_code(&Ok(()), false), "sent");
+        assert_eq!(notice_code(&Ok(()), true), "check_sent");
         for e in [
             SendError::Busy,
             SendError::NotConnected,
             SendError::Unsupported,
+            SendError::ChecksUnsupported,
             SendError::Timeout,
             SendError::Failed("x".into()),
         ] {
-            let code = notice_code(&Err(e));
+            let code = notice_code(&Err(e), true);
             assert!(ImagesNotice::from_code(code).unwrap().error, "{code}");
         }
     }

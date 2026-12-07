@@ -49,6 +49,9 @@ pub enum SendError {
     NotConnected,
     /// The agent doesn't report `supports_image_updates` (older agent, or a backend without it)
     Unsupported,
+    /// Check now for an agent that doesn't report `supports_image_checks`: it predates check_only and would run the
+    /// check as a full update
+    ChecksUnsupported,
     /// The agent is already updating
     Busy,
     /// No ack in time
@@ -72,6 +75,9 @@ impl std::fmt::Display for SendError {
         match self {
             SendError::NotConnected => write!(f, "agent isn't connected"),
             SendError::Unsupported => write!(f, "agent can't update its images"),
+            SendError::ChecksUnsupported => {
+                write!(f, "agent can't check its images without updating them")
+            }
             SendError::Busy => write!(f, "agent is already updating its images"),
             SendError::Timeout => write!(f, "agent didn't answer in time"),
             SendError::Failed(e) => write!(f, "{e}"),
@@ -200,36 +206,68 @@ fn row_to_schedule(row: &DbRow) -> ImageSchedule {
 
 /// Sends an UpdateImagesCommand for `names` (empty = every image the agent can update) to a connected agent that
 /// reports `supports_image_updates`, and waits for its ack. The pull runs on the agent; its UpdateImagesResult
-/// arrives later and is kept on the registry (see [`AgentRegistry::record_image_result`]).
+/// arrives later and is kept on the registry (see [`AgentRegistry::record_image_result`]). The agent skips images
+/// whose source digest hasn't changed.
 pub async fn send_update(
     registry: &AgentRegistry,
     agent_id: &str,
     names: Vec<String>,
 ) -> Result<(), SendError> {
-    let images = registry
-        .images(agent_id)
+    send_command(registry, agent_id, names, false).await
+}
+
+/// Asks the agent to check its images' source digests without pulling anything (Check now). Refuses like
+/// [`send_update`], and also when the agent doesn't report `supports_image_checks`. The check's result is kept as the agent's last check; what it found arrives in the agent's next
+/// AgentStatus, on each image's digests and `update_available`.
+pub async fn send_check(
+    registry: &AgentRegistry,
+    agent_id: &str,
+    names: Vec<String>,
+) -> Result<(), SendError> {
+    send_command(registry, agent_id, names, true).await
+}
+
+async fn send_command(
+    registry: &AgentRegistry,
+    agent_id: &str,
+    names: Vec<String>,
+    check_only: bool,
+) -> Result<(), SendError> {
+    // one lookup: what's checked here is what the command reaches, even if the agent reconnects meanwhile
+    let agent = registry
+        .get(agent_id)
         .await
         .ok_or(SendError::NotConnected)?;
-    if !images.supported {
-        return Err(SendError::Unsupported);
+    let command_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut agent = agent.write().await;
+        if !agent.images.supported {
+            return Err(SendError::Unsupported);
+        }
+        // an agent from before check_only ignores it and would pull
+        if check_only && !agent.images.checks_supported {
+            return Err(SendError::ChecksUnsupported);
+        }
+        if check_only {
+            agent.images.pending_checks.insert(command_id.clone());
+        }
     }
 
-    let command_id = uuid::Uuid::new_v4().to_string();
     info!(
         agent_id = %agent_id,
         command_id = %command_id,
         images = %if names.is_empty() { "all".to_owned() } else { names.join(", ") },
-        "Sending image update"
+        "Sending image {}",
+        if check_only { "check" } else { "update" }
     );
     let command = CoordinatorMessage {
         payload: Some(CoordinatorPayload::UpdateImages(UpdateImagesCommand {
             command_id: command_id.clone(),
             images: names,
-            check_only: false,
+            check_only,
         })),
     };
-    let reply = registry
-        .send_command(agent_id, command, &command_id, ACK_TIMEOUT)
+    let sent = AgentRegistry::send_command_to(&agent, command, &command_id, ACK_TIMEOUT)
         .await
         .map_err(|e| {
             let e = e.to_string();
@@ -240,14 +278,28 @@ pub async fn send_update(
             } else {
                 SendError::Failed(e)
             }
-        })?;
-    match reply.payload {
-        Some(AgentPayload::Ack(ack)) if ack.accepted => Ok(()),
-        Some(AgentPayload::Ack(ack)) => Err(refusal(ack.error)),
-        Some(AgentPayload::Result(r)) if r.success => Ok(()),
-        Some(AgentPayload::Result(r)) => Err(refusal(r.error)),
-        other => Err(SendError::Failed(format!("unexpected reply: {other:?}"))),
+        })
+        .and_then(|reply| match reply.payload {
+            Some(AgentPayload::Ack(ack)) if ack.accepted => Ok(()),
+            Some(AgentPayload::Ack(ack)) => Err(refusal(ack.error)),
+            Some(AgentPayload::Result(r)) if r.success => Ok(()),
+            Some(AgentPayload::Result(r)) => Err(refusal(r.error)),
+            other => Err(SendError::Failed(format!("unexpected reply: {other:?}"))),
+        });
+    // a check that was turned down never reports; one that timed out may still, so keep waiting for it
+    if check_only
+        && sent
+            .as_ref()
+            .is_err_and(|e| !matches!(e, SendError::Timeout))
+    {
+        agent
+            .write()
+            .await
+            .images
+            .pending_checks
+            .remove(&command_id);
     }
+    sent
 }
 
 /// An agent already updating answers "already running" (older wording: "busy").
@@ -334,7 +386,7 @@ mod tests {
     use crate::agent_registry::{AgentType, ImageUpdateReport};
     use crate::config::DatabaseConfig;
     use crate::db::Database;
-    use kuiper_agent_proto::{AgentMessage, CommandAck, ImageInfo, ImageUpdate};
+    use kuiper_agent_proto::{AgentMessage, AgentStatus, CommandAck, ImageInfo, ImageUpdate};
     use std::sync::Mutex;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -498,6 +550,15 @@ mod tests {
         registry: &AgentRegistry,
         supported: bool,
     ) -> mpsc::Receiver<CoordinatorMessage> {
+        agent_with(registry, supported, supported).await
+    }
+
+    /// [`agent`], for an agent that may update images but not check them (one from before check_only).
+    async fn agent_with(
+        registry: &AgentRegistry,
+        updates: bool,
+        checks: bool,
+    ) -> mpsc::Receiver<CoordinatorMessage> {
         let (tx, rx) = mpsc::channel(4);
         registry
             .register(
@@ -514,12 +575,16 @@ mod tests {
         registry
             .set_images(
                 "a1",
-                supported,
-                vec![ImageInfo {
-                    name: "macos-15".into(),
-                    source: "ghcr.io/cirruslabs/macos-sequoia-xcode:latest".into(),
+                &AgentStatus {
+                    supports_image_updates: updates,
+                    supports_image_checks: checks,
+                    images: vec![ImageInfo {
+                        name: "macos-15".into(),
+                        source: "ghcr.io/cirruslabs/macos-sequoia-xcode:latest".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
+                },
             )
             .await;
         rx
@@ -610,6 +675,7 @@ mod tests {
         registry
             .record_image_result(
                 "a1",
+                "u1",
                 ImageUpdateReport {
                     finished_at: t(0),
                     success: false,
@@ -625,5 +691,103 @@ mod tests {
             .await;
         let last = registry.images("a1").await.unwrap().last_result.unwrap();
         assert_eq!(last.images[0].error, "pull failed");
+    }
+
+    fn report(error: &str) -> ImageUpdateReport {
+        ImageUpdateReport {
+            finished_at: t(0),
+            success: error.is_empty(),
+            error: error.to_owned(),
+            images: vec![ImageUpdate {
+                name: "macos-15".into(),
+                success: error.is_empty(),
+                error: error.to_owned(),
+                skipped: false,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_check() {
+        let registry = Arc::new(AgentRegistry::new());
+        assert_eq!(
+            send_check(&registry, "a1", vec![]).await,
+            Err(SendError::NotConnected)
+        );
+
+        // Check now sends a check_only command for every image
+        let rx = agent(&registry, true).await;
+        let answered = ack_next(registry.clone(), rx, true, "");
+        assert_eq!(send_check(&registry, "a1", vec![]).await, Ok(()));
+        let cmd = answered.await.unwrap();
+        assert!(cmd.check_only);
+        assert!(cmd.images.is_empty());
+
+        // its result is the last check, and leaves the last update alone
+        registry
+            .record_image_result("a1", "an-update", report("pull failed"))
+            .await;
+        registry
+            .record_image_result("a1", &cmd.command_id, report("registry unreachable"))
+            .await;
+        let images = registry.images("a1").await.unwrap();
+        assert_eq!(images.last_result.unwrap().error, "pull failed");
+        assert_eq!(images.last_check.unwrap().error, "registry unreachable");
+        assert!(images.pending_checks.is_empty());
+
+        // an update's result never lands on the last check
+        let rx = agent(&registry, true).await;
+        let answered = ack_next(registry.clone(), rx, true, "");
+        assert_eq!(send_update(&registry, "a1", vec![]).await, Ok(()));
+        let cmd = answered.await.unwrap();
+        assert!(!cmd.check_only);
+        registry
+            .record_image_result("a1", &cmd.command_id, report(""))
+            .await;
+        let images = registry.images("a1").await.unwrap();
+        assert!(images.last_result.unwrap().success);
+        assert!(images.last_check.is_none());
+
+        // a check the agent turns down isn't waited on
+        let rx = agent(&registry, true).await;
+        ack_next(registry.clone(), rx, false, "image update already running");
+        assert_eq!(
+            send_check(&registry, "a1", vec![]).await,
+            Err(SendError::Busy)
+        );
+        assert!(
+            registry
+                .images("a1")
+                .await
+                .unwrap()
+                .pending_checks
+                .is_empty()
+        );
+
+        // older agent: nothing sent
+        let mut rx = agent(&registry, false).await;
+        assert_eq!(
+            send_check(&registry, "a1", vec![]).await,
+            Err(SendError::Unsupported)
+        );
+        assert!(rx.try_recv().is_err());
+
+        // agent that updates images but predates check_only: it would pull, so nothing is sent, and updates still go
+        let mut rx = agent_with(&registry, true, false).await;
+        assert_eq!(
+            send_check(&registry, "a1", vec![]).await,
+            Err(SendError::ChecksUnsupported)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            registry
+                .images("a1")
+                .await
+                .unwrap()
+                .pending_checks
+                .is_empty()
+        );
+        ack_next(registry.clone(), rx, true, "");
+        assert_eq!(send_update(&registry, "a1", vec![]).await, Ok(()));
     }
 }

@@ -6,9 +6,11 @@
 // Allow dead code for fields/methods that may be useful for future features
 
 use anyhow::{Result, anyhow};
-use kuiper_agent_proto::{AgentMessage, CoordinatorMessage, ImageInfo, ImageUpdate};
+use kuiper_agent_proto::{
+    AgentMessage, AgentPayload, AgentStatus, CoordinatorMessage, ImageInfo, ImageUpdate,
+};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -202,10 +204,18 @@ pub struct ConnectedAgent {
 pub struct AgentImages {
     /// The agent can update its images on command. False for older agents and backends without it
     pub supported: bool,
+    /// The agent honors check_only (Check now). False for agents that predate it, which would run a check as a
+    /// full update
+    pub checks_supported: bool,
     /// Images its config names, from the last AgentStatus
     pub images: Vec<ImageInfo>,
     /// Result of the last image update it finished
     pub last_result: Option<ImageUpdateReport>,
+    /// Result of the last image check (check_only) it finished. What the check found arrives in the next
+    /// AgentStatus, on each image's digests and `update_available`
+    pub last_check: Option<ImageUpdateReport>,
+    /// Command ids of checks sent and not yet finished, so their results aren't taken for updates
+    pub pending_checks: HashSet<String>,
 }
 
 /// An agent's finished image update.
@@ -789,7 +799,17 @@ impl AgentRegistry {
             .get(agent_id)
             .await
             .ok_or_else(|| anyhow!("Agent not found: {agent_id}"))?;
+        Self::send_command_to(&agent, command, command_id, timeout).await
+    }
 
+    /// [`Self::send_command`] to an agent connection already looked up, so a check made on it (e.g. what it supports)
+    /// holds for the agent the command reaches, even if the same ID reconnects meanwhile.
+    pub async fn send_command_to(
+        agent: &Arc<RwLock<ConnectedAgent>>,
+        command: CoordinatorMessage,
+        command_id: &str,
+        timeout: Duration,
+    ) -> Result<AgentMessage> {
         // Register pending command
         let rx = {
             let agent = agent.read().await;
@@ -834,6 +854,10 @@ impl AgentRegistry {
 
     /// Handle a response from an agent
     pub async fn handle_response(&self, agent_id: &str, command_id: &str, response: AgentMessage) {
+        // a refused image check never reports a result; forget it even if nobody waits on the ack any more
+        if matches!(&response.payload, Some(AgentPayload::Ack(ack)) if !ack.accepted) {
+            self.forget_image_check(agent_id, command_id).await;
+        }
         if self.get(agent_id).await.is_some()
             && !self.try_complete(agent_id, command_id, response).await
         {
@@ -863,18 +887,44 @@ impl AgentRegistry {
     }
 
     /// Keep the images and image-update support from an agent's latest status.
-    pub async fn set_images(&self, agent_id: &str, supported: bool, images: Vec<ImageInfo>) {
+    pub async fn set_images(&self, agent_id: &str, status: &AgentStatus) {
         if let Some(agent) = self.get(agent_id).await {
             let mut agent = agent.write().await;
-            agent.images.supported = supported;
-            agent.images.images = images;
+            agent.images.supported = status.supports_image_updates;
+            agent.images.checks_supported = status.supports_image_checks;
+            agent.images.images = status.images.clone();
         }
     }
 
-    /// Keep the result of an image update the agent finished.
-    pub async fn record_image_result(&self, agent_id: &str, report: ImageUpdateReport) {
+    /// Note that `command_id` is an image check, so its result is kept as the last check, not the last update.
+    pub async fn expect_image_check(&self, agent_id: &str, command_id: &str) {
         if let Some(agent) = self.get(agent_id).await {
-            agent.write().await.images.last_result = Some(report);
+            let mut agent = agent.write().await;
+            agent.images.pending_checks.insert(command_id.to_owned());
+        }
+    }
+
+    /// Forget a check the agent turned down, so it doesn't wait for a result that won't come. No-op for other ids.
+    pub async fn forget_image_check(&self, agent_id: &str, command_id: &str) {
+        if let Some(agent) = self.get(agent_id).await {
+            agent.write().await.images.pending_checks.remove(command_id);
+        }
+    }
+
+    /// Keep the result of an image update or check the agent finished.
+    pub async fn record_image_result(
+        &self,
+        agent_id: &str,
+        command_id: &str,
+        report: ImageUpdateReport,
+    ) {
+        if let Some(agent) = self.get(agent_id).await {
+            let images = &mut agent.write().await.images;
+            if images.pending_checks.remove(command_id) {
+                images.last_check = Some(report);
+            } else {
+                images.last_result = Some(report);
+            }
         }
     }
 
