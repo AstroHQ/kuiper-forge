@@ -27,7 +27,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -40,7 +40,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::admin::AdminState;
 use crate::agent_logs::{self, AgentLogStore};
-use crate::agent_registry::{AgentCapacity, AgentRegistry, AgentType, ImageUpdateReport};
+use crate::agent_registry::{
+    AgentCapacity, AgentRegistry, AgentType, ConnectedAgent, ImageUpdateReport,
+};
 use crate::auth::AuthManager;
 use crate::config::{TlsConfig, WebhookConfig};
 use crate::fleet::FleetNotifier;
@@ -534,7 +536,7 @@ impl AgentService for AgentServiceImpl {
         let (command_tx, mut command_rx) = mpsc::channel::<CoordinatorMessage>(32);
 
         // Register the agent with actual values from the status message
-        let _agent = self
+        let agent = self
             .agent_registry
             .register(
                 agent_id.clone(),
@@ -551,7 +553,7 @@ impl AgentService for AgentServiceImpl {
         // before the fleet notify below, so the first scheduling pass already sees external usage
         self.agent_registry.set_capacity(&agent_id, capacity).await;
         if let Some(AgentPayload::Status(status)) = &first_msg.payload {
-            self.agent_registry.set_images(&agent_id, status).await;
+            agent.write().await.images.apply_status(status);
         }
 
         // Notify fleet manager to check if runners need to be created
@@ -591,6 +593,7 @@ impl AgentService for AgentServiceImpl {
                             Some(Ok(agent_msg)) => {
                                 handle_agent_message(
                                     &agent_registry,
+                                    &agent,
                                     &agent_id,
                                     agent_msg,
                                     runner_state.as_ref(),
@@ -693,8 +696,11 @@ impl AgentService for AgentServiceImpl {
 }
 
 /// Handle messages received from an agent
+/// `agent` is the connection the message came in on: image state goes there, not to whatever is registered under
+/// `agent_id` now, which may be a newer connection.
 async fn handle_agent_message(
     registry: &AgentRegistry,
+    agent: &Arc<RwLock<ConnectedAgent>>,
     agent_id: &str,
     msg: AgentMessage,
     runner_state: Option<&Arc<RunnerStateStore>>,
@@ -730,7 +736,7 @@ async fn handle_agent_message(
                     label_sets,
                 )
                 .await;
-            registry.set_images(agent_id, &status).await;
+            agent.write().await.images.apply_status(&status);
             let vm_names: Vec<String> = status.vms.iter().map(|vm| vm.name.clone()).collect();
             registry.settle_reservations(agent_id, &vm_names).await;
 
@@ -840,18 +846,15 @@ async fn handle_agent_message(
                     failed = images.images.iter().filter(|i| !i.success).count(),
                     "Image update finished"
                 );
-                registry
-                    .record_image_result(
-                        agent_id,
-                        &command_id,
-                        ImageUpdateReport {
-                            finished_at: chrono::Utc::now(),
-                            success,
-                            error: result.error.clone(),
-                            images: images.images.clone(),
-                        },
-                    )
-                    .await;
+                agent.write().await.images.record_result(
+                    &command_id,
+                    ImageUpdateReport {
+                        finished_at: chrono::Utc::now(),
+                        success,
+                        error: result.error.clone(),
+                        images: images.images.clone(),
+                    },
+                );
                 registry
                     .try_complete(
                         agent_id,
@@ -1393,6 +1396,58 @@ async fn run_grpc_only_server(
 
 #[cfg(test)]
 mod tests {
-    // Integration tests would go here
-    // These would require setting up a test CA and certificates
+    use super::*;
+    use kuiper_agent_proto::{AgentStatus, CommandResult, UpdateImagesResult};
+
+    async fn connect(registry: &AgentRegistry) -> Arc<RwLock<ConnectedAgent>> {
+        let (tx, _rx) = mpsc::channel(4);
+        registry
+            .register(
+                "a1".into(),
+                AgentType::TART,
+                "a1.local".into(),
+                2,
+                0,
+                vec![],
+                vec![],
+                tx,
+            )
+            .await
+    }
+
+    /// A status or image result still in flight on a dropped stream lands on that stream's connection, not on the
+    /// agent that reconnected under the same ID.
+    #[tokio::test]
+    async fn test_image_messages_stay_on_their_connection() {
+        let registry = AgentRegistry::new();
+        let old = connect(&registry).await;
+        old.write().await.images.pending_checks.insert("c1".into());
+        let new = connect(&registry).await;
+
+        let status = AgentMessage {
+            payload: Some(AgentPayload::Status(AgentStatus {
+                supports_image_updates: true,
+                supports_image_checks: true,
+                ..Default::default()
+            })),
+        };
+        handle_agent_message(&registry, &old, "a1", status, None, None, None).await;
+        assert!(old.read().await.images.checks_supported);
+        assert!(!new.read().await.images.checks_supported);
+
+        let result = AgentMessage {
+            payload: Some(AgentPayload::Result(CommandResult {
+                command_id: "c1".into(),
+                success: true,
+                error: String::new(),
+                result: Some(CommandResultPayload::UpdateImages(UpdateImagesResult {
+                    images: vec![],
+                })),
+            })),
+        };
+        handle_agent_message(&registry, &old, "a1", result, None, None, None).await;
+        assert!(old.read().await.images.last_check.is_some());
+        assert!(new.read().await.images.last_result.is_none());
+        assert!(new.read().await.images.last_check.is_none());
+    }
 }

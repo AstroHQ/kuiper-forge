@@ -218,6 +218,26 @@ pub struct AgentImages {
     pub pending_checks: HashSet<String>,
 }
 
+impl AgentImages {
+    /// Keep the images and image-update support from one of the agent's statuses. Applied to the connection that
+    /// sent it, so a status still in flight on a dropped stream can't land on a newer agent under the same ID.
+    pub fn apply_status(&mut self, status: &AgentStatus) {
+        self.supported = status.supports_image_updates;
+        self.checks_supported = status.supports_image_checks;
+        self.images = status.images.clone();
+    }
+
+    /// Keep a finished image update's or check's result: the last check when `command_id` is a check sent on this
+    /// connection, otherwise the last update.
+    pub fn record_result(&mut self, command_id: &str, report: ImageUpdateReport) {
+        if self.pending_checks.remove(command_id) {
+            self.last_check = Some(report);
+        } else {
+            self.last_result = Some(report);
+        }
+    }
+}
+
 /// An agent's finished image update.
 #[derive(Debug, Clone)]
 pub struct ImageUpdateReport {
@@ -886,13 +906,11 @@ impl AgentRegistry {
         }
     }
 
-    /// Keep the images and image-update support from an agent's latest status.
+    /// Keep the images and image-update support from an agent's latest status. The server applies a status to the
+    /// connection that received it instead (see [`AgentImages::apply_status`]).
     pub async fn set_images(&self, agent_id: &str, status: &AgentStatus) {
         if let Some(agent) = self.get(agent_id).await {
-            let mut agent = agent.write().await;
-            agent.images.supported = status.supports_image_updates;
-            agent.images.checks_supported = status.supports_image_checks;
-            agent.images.images = status.images.clone();
+            agent.write().await.images.apply_status(status);
         }
     }
 
@@ -911,7 +929,8 @@ impl AgentRegistry {
         }
     }
 
-    /// Keep the result of an image update or check the agent finished.
+    /// Keep the result of an image update or check the agent finished. The server records a result on the connection
+    /// that received it instead (see [`AgentImages::record_result`]).
     pub async fn record_image_result(
         &self,
         agent_id: &str,
@@ -919,12 +938,7 @@ impl AgentRegistry {
         report: ImageUpdateReport,
     ) {
         if let Some(agent) = self.get(agent_id).await {
-            let images = &mut agent.write().await.images;
-            if images.pending_checks.remove(command_id) {
-                images.last_check = Some(report);
-            } else {
-                images.last_result = Some(report);
-            }
+            agent.write().await.images.record_result(command_id, report);
         }
     }
 
