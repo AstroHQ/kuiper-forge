@@ -101,6 +101,23 @@ message AgentStatus {
     // Runner programs this agent can start besides the GitHub Actions runner, e.g. ["forgejo"]. Jobs from a forge
     // only go to agents that list its kind. Empty from older agents: GitHub only
     repeated string runner_kinds = 12;
+    // The images this agent's config names (LabelSet.id values) and where each is refreshed from. Empty from older
+    // agents
+    repeated ImageInfo images = 13;
+    // The agent acts on UpdateImagesCommand. False from older agents and from agents whose backend can't update
+    // images, so the coordinator never sends them one
+    bool supports_image_updates = 14;
+}
+
+// One image an agent creates runners from
+message ImageInfo {
+    string name = 1;         // as the agent's config names it, same as LabelSet.id
+    // The OCI ref an update pulls. The image itself for an OCI image; the configured source for a local image that has
+    // one. Empty when the image can't be updated (a local image without a source)
+    string source = 2;
+    int64 updated_at = 3;    // Unix seconds of this agent run's last successful update, 0 if none yet
+    string last_error = 4;   // why the last update failed, empty if it didn't
+    bool updating = 5;       // an update of this image is running now
 }
 
 // A host-wide VM limit, e.g. tart's macOS guest limit
@@ -181,6 +198,7 @@ message CommandResult {
     oneof result {
         CreateRunnerResult create_runner = 4;
         DestroyRunnerResult destroy_runner = 5;
+        UpdateImagesResult update_images = 6;
     }
 }
 
@@ -193,6 +211,17 @@ message DestroyRunnerResult {
     // Empty - just indicates success
 }
 
+// How each image in an UpdateImagesCommand went. CommandResult.success is true only if every one did
+message UpdateImagesResult {
+    repeated ImageUpdate images = 1;
+}
+
+message ImageUpdate {
+    string name = 1;
+    bool success = 2;
+    string error = 3;
+}
+
 message Pong {}
 
 // Messages FROM coordinator TO agent
@@ -201,6 +230,8 @@ message CoordinatorMessage {
         CreateRunnerCommand create_runner = 1;
         DestroyRunnerCommand destroy_runner = 2;
         Ping ping = 3;
+        // Only sent to agents with AgentStatus.supports_image_updates
+        UpdateImagesCommand update_images = 4;
     }
 }
 
@@ -229,6 +260,15 @@ message ForgejoRunner {
 message DestroyRunnerCommand {
     string command_id = 1;
     string vm_id = 2;
+}
+
+// Refresh images from their sources: pull an OCI image, or pull a local image's source and swap a fresh clone in once
+// no runner is being cloned from it. Acked at once (rejected if an update is already running), then answered with a
+// CommandResult carrying UpdateImagesResult when every image is done
+message UpdateImagesCommand {
+    string command_id = 1;
+    // Names from AgentStatus.images to update. Empty: every image that has a source
+    repeated string images = 2;
 }
 
 message Ping {}

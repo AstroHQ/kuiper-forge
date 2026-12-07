@@ -321,6 +321,8 @@ async fn test_agent_service_requires_mtls_grpc_only_mode() {
             agent_version: String::new(),
             limits: vec![],
             runner_kinds: vec![],
+            images: vec![],
+            supports_image_updates: false,
         })),
     })
     .await
@@ -405,6 +407,8 @@ async fn test_agent_service_requires_mtls_webhook_mode() {
             agent_version: String::new(),
             limits: vec![],
             runner_kinds: vec![],
+            images: vec![],
+            supports_image_updates: false,
         })),
     })
     .await
@@ -775,6 +779,8 @@ async fn connect_with_version(
             agent_version: version.to_string(),
             limits: vec![],
             runner_kinds: vec![],
+            images: vec![],
+            supports_image_updates: false,
         })),
     })
     .await
