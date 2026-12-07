@@ -818,6 +818,8 @@ impl<B: VmBackend> VmAgent<B> {
             runner_kinds: vec!["forgejo".to_string()],
             images: self.backend.images().await,
             supports_image_updates: self.backend.supports_image_updates(),
+            // this agent runs check_only commands as checks for any backend that updates images
+            supports_image_checks: self.backend.supports_image_updates(),
         }
     }
 }
@@ -1227,6 +1229,7 @@ mod tests {
         let agent = test_agent(backend);
         let status = agent.status().await;
         assert!(!status.supports_image_updates);
+        assert!(!status.supports_image_checks);
         assert!(status.images.is_empty());
 
         let (commands, mut rx) = serve_fake(agent);
@@ -1277,6 +1280,7 @@ mod tests {
     async fn test_status_reports_images() {
         let status = test_agent(ImageBackend::new(0)).status().await;
         assert!(status.supports_image_updates);
+        assert!(status.supports_image_checks);
         let names: Vec<_> = status.images.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["oci", "local", "plain"]);
     }
