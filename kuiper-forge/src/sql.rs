@@ -497,6 +497,13 @@ pub const UPSERT_IMAGE_SCHEDULE: &str = r#"
         next_run_at = excluded.next_run_at
 "#;
 
+/// Marks a scheduled run on the row as it is now; matches nothing once the schedule is off or its interval changed.
+#[cfg(feature = "sqlite")]
+pub const MARK_IMAGE_SCHEDULE_RUN: &str = "UPDATE agent_image_schedules SET last_run_at = ?, next_run_at = ? WHERE agent_id = ? AND enabled = 1 AND interval_hours = ?";
+
+#[cfg(feature = "postgres")]
+pub const MARK_IMAGE_SCHEDULE_RUN: &str = "UPDATE agent_image_schedules SET last_run_at = $1, next_run_at = $2 WHERE agent_id = $3 AND enabled = 1 AND interval_hours = $4";
+
 #[cfg(feature = "sqlite")]
 pub const SELECT_DUE_IMAGE_SCHEDULES: &str = "SELECT agent_id, enabled, interval_hours, last_run_at, next_run_at FROM agent_image_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at";
 

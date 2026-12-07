@@ -141,18 +141,20 @@ impl ImageScheduleStore {
     }
 
     /// Marks a run at `now` and moves the next one an interval on, so a coordinator that was down runs a missed
-    /// schedule once, not once per missed interval.
-    pub async fn mark_run(
-        &self,
-        schedule: &ImageSchedule,
-        now: DateTime<Utc>,
-    ) -> Result<(), sqlx::Error> {
-        self.save(&ImageSchedule {
-            last_run_at: Some(now),
-            next_run_at: Some(after_hours(now, schedule.interval_hours)),
-            ..schedule.clone()
-        })
-        .await
+    /// schedule once, not once per missed interval. Reads the schedule as it is now and only touches the run times,
+    /// so switching it off or changing its interval while a scheduled send waits on the agent sticks.
+    pub async fn mark_run(&self, agent_id: &str, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        let Some(current) = self.get(agent_id).await?.filter(|s| s.enabled) else {
+            return Ok(());
+        };
+        sqlx::query(sql::MARK_IMAGE_SCHEDULE_RUN)
+            .bind(stamp(now))
+            .bind(stamp(after_hours(now, current.interval_hours)))
+            .bind(agent_id)
+            .bind(current.interval_hours as i32)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn save(&self, s: &ImageSchedule) -> Result<(), sqlx::Error> {
@@ -301,7 +303,7 @@ where
             ),
         }
         if !result.as_ref().is_err_and(SendError::retry) {
-            store.mark_run(&schedule, now).await?;
+            store.mark_run(&schedule.agent_id, now).await?;
         }
         out.push((schedule.agent_id, result));
     }
@@ -401,7 +403,7 @@ mod tests {
         );
 
         // a coordinator that was down for days runs it once, then an interval on from then
-        store.mark_run(&due[0], t(50)).await.unwrap();
+        store.mark_run(&due[0].agent_id, t(50)).await.unwrap();
         let s = store.get("a1").await.unwrap().unwrap();
         assert_eq!(s.last_run_at, Some(t(50)));
         assert_eq!(s.next_run_at, Some(t(51)));
@@ -463,6 +465,31 @@ mod tests {
             .collect();
         due.sort();
         assert_eq!(due, ["busy", "offline", "silent"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_due_keeps_a_schedule_edited_during_the_send() {
+        // turning the schedule off (or changing its interval) while a scheduled send is waiting on the agent's ack
+        // must stick: the run is marked on the row as it is now, not on the copy read before the send
+        let (_t, store) = store().await;
+        store.put("a1", true, 2, t(0)).await.unwrap();
+        let store = Arc::new(store);
+        let edit = store.clone();
+        run_due(&store, t(2), Duration::from_secs(5), move |_id| {
+            let edit = edit.clone();
+            async move {
+                edit.put("a1", false, 2, t(2)).await.unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        let s = store.get("a1").await.unwrap().unwrap();
+        assert!(
+            !s.enabled,
+            "schedule switched off during the send came back on: {s:?}"
+        );
+        assert_eq!(s.next_run_at, None);
     }
 
     /// A connected agent whose commands go to the returned receiver.
