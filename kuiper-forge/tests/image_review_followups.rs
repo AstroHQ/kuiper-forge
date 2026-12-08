@@ -177,3 +177,64 @@ async fn late_refusal_forgets_the_pending_check() {
             .contains("c2")
     );
 }
+
+fn report(error: &str) -> kuiper_forge::agent_registry::ImageUpdateReport {
+    kuiper_forge::agent_registry::ImageUpdateReport {
+        finished_at: Utc::now(),
+        success: error.is_empty(),
+        error: error.to_owned(),
+        images: vec![],
+    }
+}
+
+#[tokio::test]
+async fn image_state_from_a_dropped_stream_stays_on_its_own_connection() {
+    let registry = AgentRegistry::new();
+    let register = || {
+        let (tx, rx) = mpsc::channel(4);
+        let registry = &registry;
+        async move {
+            let handle = registry
+                .register(
+                    "a1".into(),
+                    "tart".parse::<AgentType>().unwrap(),
+                    "a1.local".into(),
+                    2,
+                    0,
+                    vec![],
+                    vec![],
+                    tx,
+                )
+                .await;
+            (handle, rx)
+        }
+    };
+    let (old, _old_rx) = register().await;
+    old.write().await.images.pending_checks.insert("c1".into());
+    // an older agent reconnects under the same ID while the first stream is still draining
+    let (_new, _new_rx) = register().await;
+
+    // the old stream's status, applied to its own connection, doesn't make the replacement look check-capable
+    old.write()
+        .await
+        .images
+        .apply_status(&kuiper_agent_proto::AgentStatus {
+            supports_image_updates: true,
+            supports_image_checks: true,
+            ..Default::default()
+        });
+    let current = registry.images("a1").await.unwrap();
+    assert!(
+        !current.checks_supported,
+        "stale status enabled Check now on the replacement"
+    );
+
+    // and the old stream's check result is its last check, not the replacement's last update
+    old.write().await.images.record_result("c1", report(""));
+    let current = registry.images("a1").await.unwrap();
+    assert!(
+        current.last_result.is_none(),
+        "old check landed as the replacement's last update"
+    );
+    assert!(old.read().await.images.last_check.is_some());
+}
