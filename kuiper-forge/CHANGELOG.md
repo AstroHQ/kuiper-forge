@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.9.2 - 2026-12-08
+#### Features
+- **(kuiper-forge)** image digest check - Update available, Check now - (073ea0e) - *jfro*
+- **(kuiper-agent-proto)** AgentStatus.supports_image_checks, so check_only only goes to agents that honor it - (3b69136) - *jfro*
+- **(kuiper-agent-proto)** image digest check fields (ImageInfo digests, check_only, skipped) - (fe3b624) - *jfro*
+
+#### Bug Fixes
+- **(kuiper-forge)** stream task holds its connection weakly, so a dropped agent's stream still ends - (fdb7e13) - *jfro*
+- **(kuiper-forge)** image statuses and results stay on the connection that sent them - (b9312bd) - *jfro*
+- **(kuiper-forge)** image card and busy notice match what the agent does; refused checks aren't left pending - (4db99f7) - *jfro*
+- **(kuiper-forge)** only offer and send Check now to agents that report supports_image_checks - (ed5bc36) - *jfro*
+- **(kuiper-forge)** keep an image schedule edited while a scheduled send waits - (87104f4) - *jfro*
+
+- - -
 ## v0.9.1 - 2026-11-15
 #### Features
 - Forgejo webhook mode (workflow_job_* from Forgejo 17) - (8b727f2) - *jfro*
