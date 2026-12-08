@@ -3,6 +3,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 - - -
 
+
 ## v0.6.3 - 2026-11-27
 #### Features
 - **(proxmox-agent)** read the Proxmox token secret from an env var or a file - (afcf924) - *coreyx*

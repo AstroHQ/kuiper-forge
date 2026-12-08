@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.8.0 - 2026-12-08
+#### Features
+- **(kuiper-agent-lib)** report supports_image_checks for backends that update images - (ded3269) - *jfro*
+- **(kuiper-agent-lib)** check-only image updates and skipped images - (ffaca8a) - *jfro*
+- **(kuiper-agent-proto)** image digest check fields (ImageInfo digests, check_only, skipped) - (fe3b624) - *jfro*
+
+- - -
 ## v0.7.1 - 2026-11-24
 #### Bug Fixes
 - **(agent-lib)** time out the coordinator connect - (f984ca6) - *jfro*

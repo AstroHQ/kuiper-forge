@@ -3,6 +3,16 @@ All notable changes to this project will be documented in this file. See [conven
 
 - - -
 
+## v0.7.2 - 2026-12-08
+#### Features
+- **(kuiper-tart-agent)** skip image updates when the source digest hasn't changed - (ca89bdd) - *jfro*
+- **(kuiper-agent-proto)** image digest check fields (ImageInfo digests, check_only, skipped) - (fe3b624) - *jfro*
+
+#### Bug Fixes
+- **(kuiper-tart-agent)** a digest-pinned image counts as current only once it's in tart's cache - (f61e45e) - *jfro*
+- **(tart)** don't delete the last copy when updating a missing local image - (cb8e4c6) - *jfro*
+
+- - -
 ## v0.7.0 - 2026-10-31
 #### Features
 - **(metrics)** show where each runner install came from - (158f52b) - *jfro*
