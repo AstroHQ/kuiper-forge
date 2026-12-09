@@ -65,6 +65,9 @@ impl Found {
 pub struct Credentials {
     /// How long a credential helper or the keychain gets to answer. None waits for as long as it takes
     wait: Option<Duration>,
+    /// Reads an environment variable. Tests give one that finds nothing, so a login in their own environment
+    /// isn't used
+    env: fn(&str) -> Option<String>,
     /// `~/.docker/config.json`
     docker_config: Option<PathBuf>,
     /// The `security` program, which tests fake
@@ -75,6 +78,7 @@ impl Credentials {
     fn new(wait: Option<Duration>) -> Self {
         Self {
             wait,
+            env: |name| std::env::var(name).ok(),
             docker_config: dirs::home_dir().map(|home| home.join(".docker/config.json")),
             security: PathBuf::from(SECURITY),
         }
@@ -94,7 +98,8 @@ impl Credentials {
     /// nothing, so the keychain doesn't prompt for a login that isn't needed.
     pub async fn find(&self, host: &str) -> Found {
         let mut problems = Vec::new();
-        let mut login = env_login(host).map(|login| (login, "TART_REGISTRY_USERNAME/PASSWORD"));
+        let mut login =
+            env_login(host, self.env).map(|login| (login, "TART_REGISTRY_USERNAME/PASSWORD"));
         if login.is_none() {
             match self.docker_login(host).await {
                 Ok(found) => login = found.map(|login| (login, "~/.docker/config.json")),
@@ -245,15 +250,15 @@ impl Credentials {
 }
 
 /// tart's `TART_REGISTRY_USERNAME`/`PASSWORD`, for `host` (all hosts unless `TART_REGISTRY_HOSTNAME` names another)
-fn env_login(host: &str) -> Option<(String, String)> {
-    if let Ok(only) = std::env::var("TART_REGISTRY_HOSTNAME")
+fn env_login(host: &str, env: fn(&str) -> Option<String>) -> Option<(String, String)> {
+    if let Some(only) = env("TART_REGISTRY_HOSTNAME")
         && only != host
     {
         return None;
     }
     Some((
-        std::env::var("TART_REGISTRY_USERNAME").ok()?,
-        std::env::var("TART_REGISTRY_PASSWORD").ok()?,
+        env("TART_REGISTRY_USERNAME")?,
+        env("TART_REGISTRY_PASSWORD")?,
     ))
 }
 
@@ -467,6 +472,7 @@ echo '{"ServerURL":"ghcr.io","Username":"user","Secret":"pa:ss"}'"#,
         let security = FakeHelper::new(&format!("touch '{}'; exit 44", asked.display()));
         let credentials = Credentials {
             wait: Some(Duration::from_secs(5)),
+            env: |_| None,
             docker_config: Some(docker_config),
             security: security.0.clone(),
         };
@@ -474,9 +480,11 @@ echo '{"ServerURL":"ghcr.io","Username":"user","Secret":"pa:ss"}'"#,
         let found = credentials.find("registry.example.com").await;
         let login = found.login.expect("docker's login");
         assert_eq!(
-            (login.user.as_str(), login.password.as_str(), login.from),
-            ("user", "pa:ss", "~/.docker/config.json")
+            (login.user.as_str(), login.from),
+            ("user", "~/.docker/config.json")
         );
+        // not assert_eq, a failure would print the password
+        assert!(login.password == "pa:ss", "not the fixture's password");
         assert!(found.problems.is_empty(), "{:?}", found.problems);
         assert!(!asked.exists(), "the keychain was asked");
 
@@ -485,6 +493,29 @@ echo '{"ServerURL":"ghcr.io","Username":"user","Secret":"pa:ss"}'"#,
         assert!(found.login.is_none());
         assert_eq!(asked.exists(), cfg!(target_os = "macos"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_env_login_is_for_all_hosts_unless_one_is_named() {
+        let all: fn(&str) -> Option<String> = |name| match name {
+            "TART_REGISTRY_USERNAME" => Some("user".into()),
+            "TART_REGISTRY_PASSWORD" => Some("secret".into()),
+            _ => None,
+        };
+        assert_eq!(env_login("ghcr.io", all), login("user", "secret"));
+
+        let one: fn(&str) -> Option<String> = |name| match name {
+            "TART_REGISTRY_HOSTNAME" => Some("ghcr.io".into()),
+            "TART_REGISTRY_USERNAME" => Some("user".into()),
+            "TART_REGISTRY_PASSWORD" => Some("secret".into()),
+            _ => None,
+        };
+        assert_eq!(env_login("ghcr.io", one), login("user", "secret"));
+        assert_eq!(env_login("other.example.com", one), None);
+
+        let no_password: fn(&str) -> Option<String> =
+            |name| (name == "TART_REGISTRY_USERNAME").then(|| "user".into());
+        assert_eq!(env_login("ghcr.io", no_password), None);
     }
 
     #[test]
