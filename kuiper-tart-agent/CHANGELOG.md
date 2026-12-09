@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file. See [conven
 
 - - -
 
+## v0.7.3 - 2026-12-09
+#### Bug Fixes
+- **(kuiper-tart-agent)** ask the keychain only when no earlier login was found - (4da73e7) - *jfro*
+- **(kuiper-tart-agent)** image check logs in with tart's registry login - (1c46e28) - *jfro*
+
+- - -
 ## v0.7.2 - 2026-12-08
 #### Features
 - **(kuiper-tart-agent)** skip image updates when the source digest hasn't changed - (ca89bdd) - *jfro*
