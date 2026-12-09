@@ -21,6 +21,7 @@
 
 mod backend;
 mod config;
+mod credentials;
 mod error;
 mod host_checks;
 mod images;
@@ -44,6 +45,9 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 
 use backend::TartBackend;
 use config::Config;
+use credentials::Credentials;
+use images::{ImageUpdater, TartCli};
+use registry::OciRegistry;
 use ssh::SshConfig;
 
 /// Tart VM Agent for CI Runner Coordination
@@ -98,6 +102,9 @@ enum Commands {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Check each image against its registry, as the coordinator's image check does. Run it once on the host after
+    /// `tart login`, so macOS can ask to let the agent read that login
+    CheckImages,
 }
 
 #[tokio::main]
@@ -131,6 +138,9 @@ async fn main() -> anyhow::Result<()> {
                 yes,
             } => {
                 return update::run(version, check, yes).await;
+            }
+            Commands::CheckImages => {
+                return cmd_check_images(&config_path, &data_dir).await;
             }
         }
     }
@@ -413,6 +423,65 @@ pub(crate) async fn cmd_install(
     println!("  Start:        launchctl load {}", plist_path.display());
     println!("  Uninstall:    kuiper-tart-agent uninstall");
 
+    Ok(())
+}
+
+/// Handle the check-images subcommand: the coordinator's image check, run by hand. It waits on macOS's keychain
+/// prompt, which the running agent can't do.
+async fn cmd_check_images(config_path: &Path, data_dir: &Path) -> anyhow::Result<()> {
+    let config = Config::load(config_path)?;
+
+    // the images TartBackend hands its updater
+    let images = kuiper_agent_lib::labels::capabilities(
+        &config.agent.labels,
+        &config.tart.base_image,
+        &config.tart.image_mappings,
+    )
+    .into_iter()
+    .map(|capability| capability.id);
+    let updater = ImageUpdater::new(
+        Arc::new(TartCli),
+        Arc::new(OciRegistry::new(Credentials::interactive())),
+        images,
+        &config.tart.image_sources,
+        Some(data_dir.join("image-digests.json")),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+
+    println!("Checking images against their registries.");
+    println!(
+        "If macOS asks to let `security` read a registry login, choose Always Allow so the agent can read it too.\n"
+    );
+    let mut failed = 0;
+    for image in updater.infos() {
+        println!("{}", image.name);
+        if image.source.is_empty() {
+            println!("  no source, give it one under [tart.image_sources] to update it\n");
+            continue;
+        }
+        if image.source != image.name {
+            println!("  source:  {}", image.source);
+        }
+        if let Err(e) = updater.check(&image.name).await {
+            failed += 1;
+            println!("  check failed: {e}\n");
+            continue;
+        }
+        let checked = updater.infos().into_iter().find(|i| i.name == image.name);
+        let Some(checked) = checked else { continue };
+        println!("  latest:  {}", checked.latest_digest);
+        if checked.current_digest.is_empty() {
+            println!("  current: unknown, the next update pulls it\n");
+        } else if checked.update_available {
+            println!("  current: {} (update available)\n", checked.current_digest);
+        } else {
+            println!("  current: up to date\n");
+        }
+    }
+
+    if failed > 0 {
+        return Err(anyhow::anyhow!("{failed} image check(s) failed"));
+    }
     Ok(())
 }
 

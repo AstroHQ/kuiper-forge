@@ -134,6 +134,11 @@ max_total_vms = 5
 # images don't need a login on each host. An OCI image is refreshed with `tart pull`. A local image is rebuilt from
 # the OCI ref given here: the agent pulls it, clones it, and swaps the clone in under the local name once no runner
 # is being cloned from it. Local images without an entry aren't updated.
+#
+# Before an update the agent asks the registry whether the image changed. For a private registry it uses the login
+# tart uses: TART_REGISTRY_USERNAME/PASSWORD, ~/.docker/config.json, or what `tart login` saved in the keychain.
+# macOS asks before it lets anything but tart read that keychain login, and the agent can't answer the prompt, so
+# run `kuiper-tart-agent check-images` once on the host after `tart login` and choose Always Allow.
 # [tart.image_sources]
 # "macos-sequoia-xcode16" = "ghcr.io/cirruslabs/macos-sequoia-xcode:16"
 

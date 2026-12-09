@@ -27,6 +27,7 @@ use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 
 use crate::config::TartConfig;
+use crate::credentials::Credentials;
 use crate::error::{Error, Result};
 use crate::images::{ImageUpdater, TartCli};
 use crate::registry::OciRegistry;
@@ -141,7 +142,7 @@ impl TartBackend {
         let changed = Arc::new(Notify::new());
         let images = ImageUpdater::new(
             Arc::new(TartCli),
-            Arc::new(OciRegistry::new()),
+            Arc::new(OciRegistry::new(Credentials::background())),
             capabilities.iter().map(|capability| capability.id.clone()),
             &config.image_sources,
             Some(data_dir.join("image-digests.json")),
