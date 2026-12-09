@@ -15,7 +15,7 @@ use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::credentials::Credentials;
+use crate::credentials::{Credentials, Found};
 use crate::error::{Error, Result};
 
 /// The manifest type tart pulls
@@ -165,6 +165,8 @@ impl OciRegistry {
     pub fn new(credentials: Credentials) -> Self {
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
+            // logins and tokens go out on these requests, so a redirect can't take one to plain http either
+            .https_only(true)
             .user_agent(concat!("kuiper-tart-agent/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -184,20 +186,27 @@ impl OciRegistry {
         request.send().await.map_err(registry_error)
     }
 
-    /// Answer a 401's challenge: a bearer token from its realm, or basic credentials.
-    async fn authorization(&self, oci: &OciRef, challenge: &str) -> Result<Auth> {
-        let challenge = Challenge::parse(challenge)
-            .ok_or_else(|| Error::Registry(format!("Can't read {}'s auth challenge", oci.host)))?;
+    /// The login for `oci`'s registry, with what couldn't be read logged.
+    async fn find_login(&self, oci: &OciRef) -> Found {
         let found = self.credentials.find(&oci.host).await;
         for problem in &found.problems {
             warn!("Couldn't get {}'s login: {}", oci.host, problem);
         }
+        found
+    }
+
+    /// Answer a 401's challenge: a bearer token from its realm, or basic credentials. Also returns
+    /// [`Found::note`], for when the registry refuses the answer.
+    async fn authorization(&self, oci: &OciRef, challenge: &str) -> Result<(Auth, String)> {
+        let challenge = Challenge::parse(challenge)
+            .ok_or_else(|| Error::Registry(format!("Can't read {}'s auth challenge", oci.host)))?;
         if challenge.scheme.eq_ignore_ascii_case("basic") {
+            let found = self.find_login(oci).await;
             let note = found.note(&oci.host);
             let login = found
                 .login
                 .ok_or_else(|| Error::Registry(format!("{} wants a login{note}", oci.host)))?;
-            return Ok(Auth::Basic(login.user, login.password));
+            return Ok((Auth::Basic(login.user, login.password), note));
         }
         if !challenge.scheme.eq_ignore_ascii_case("bearer") {
             return Err(Error::Registry(format!(
@@ -214,11 +223,20 @@ impl OciRegistry {
                 oci.host
             ))
         })?;
+        // the realm gets the login and sends back a token, neither can go over plain http
+        if url.scheme() != "https" {
+            return Err(Error::Registry(format!(
+                "{}'s auth realm {realm} isn't https",
+                oci.host
+            )));
+        }
         for key in ["scope", "service"] {
             if let Some(value) = challenge.param(key) {
                 url.query_pairs_mut().append_pair(key, value);
             }
         }
+        let found = self.find_login(oci).await;
+        let note = found.note(&oci.host);
         let mut request = self.client.get(url);
         if let Some(login) = &found.login {
             request = request.basic_auth(&login.user, Some(&login.password));
@@ -226,10 +244,9 @@ impl OciRegistry {
         let response = request.send().await.map_err(registry_error)?;
         if !response.status().is_success() {
             return Err(Error::Registry(format!(
-                "{} refused a token: HTTP {}{}",
+                "{} refused a token: HTTP {}{note}",
                 oci.host,
-                response.status(),
-                found.note(&oci.host)
+                response.status()
             )));
         }
         #[derive(serde::Deserialize)]
@@ -242,7 +259,7 @@ impl OciRegistry {
             .token
             .or(token.access_token)
             .ok_or_else(|| Error::Registry(format!("{} sent no token", oci.host)))?;
-        Ok(Auth::Bearer(token))
+        Ok((Auth::Bearer(token), note))
     }
 }
 
@@ -255,6 +272,7 @@ impl Registry for OciRegistry {
         }
         let url = oci.manifest_url();
         let mut response = self.get_manifest(&url, None).await?;
+        let mut note = String::new();
         if response.status() == StatusCode::UNAUTHORIZED {
             let challenge = response
                 .headers()
@@ -262,12 +280,19 @@ impl Registry for OciRegistry {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            let auth = self.authorization(&oci, &challenge).await?;
+            let (auth, login_note) = self.authorization(&oci, &challenge).await?;
             response = self.get_manifest(&url, Some(&auth)).await?;
+            // a registry can hand out a token and still refuse the manifest, which login it was says why
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                note = login_note;
+            }
         }
         if !response.status().is_success() {
             return Err(Error::Registry(format!(
-                "Looking up {reference}: HTTP {}",
+                "Looking up {reference}: HTTP {}{note}",
                 response.status()
             )));
         }
@@ -339,6 +364,19 @@ mod tests {
         let c = Challenge::parse(r#"Basic realm="Registry""#).unwrap();
         assert_eq!(c.scheme, "Basic");
         assert_eq!(c.param("realm"), Some("Registry"));
+    }
+
+    /// Refused before any login is looked up, so nothing is sent.
+    #[tokio::test]
+    async fn test_plain_http_auth_realm_is_refused() {
+        let registry = OciRegistry::new(Credentials::background());
+        let oci = OciRef::parse("registry.example.com/org/image:1").unwrap();
+        let challenge =
+            r#"Bearer realm="http://auth.example.com/token",service="registry.example.com""#;
+        let Err(error) = registry.authorization(&oci, challenge).await else {
+            panic!("an http realm was accepted");
+        };
+        assert!(error.to_string().contains("isn't https"), "{error}");
     }
 
     #[test]

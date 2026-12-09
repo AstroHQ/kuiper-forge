@@ -9,6 +9,7 @@
 //! would come back after each agent update. Allowing `security` once covers `check-images` and the LaunchAgent.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -64,64 +65,63 @@ impl Found {
 pub struct Credentials {
     /// How long a credential helper or the keychain gets to answer. None waits for as long as it takes
     wait: Option<Duration>,
+    /// `~/.docker/config.json`
+    docker_config: Option<PathBuf>,
+    /// The `security` program, which tests fake
+    security: PathBuf,
 }
 
 impl Credentials {
+    fn new(wait: Option<Duration>) -> Self {
+        Self {
+            wait,
+            docker_config: dirs::home_dir().map(|home| home.join(".docker/config.json")),
+            security: PathBuf::from(SECURITY),
+        }
+    }
+
     /// For the running agent: gives up on a keychain prompt nobody answers.
     pub fn background() -> Self {
-        Self {
-            wait: Some(BACKGROUND_WAIT),
-        }
+        Self::new(Some(BACKGROUND_WAIT))
     }
 
     /// For a command someone is running: waits while they answer macOS's keychain prompt.
     pub fn interactive() -> Self {
-        Self { wait: None }
+        Self::new(None)
     }
 
+    /// The first login tart's places give for `host`. A later place is only asked when the ones before it gave
+    /// nothing, so the keychain doesn't prompt for a login that isn't needed.
     pub async fn find(&self, host: &str) -> Found {
         let mut problems = Vec::new();
-        if let Some((user, password)) = env_login(host) {
-            return Found {
-                login: Some(Login {
-                    user,
-                    password,
-                    from: "TART_REGISTRY_USERNAME/PASSWORD",
-                }),
-                problems,
-            };
+        let mut login = env_login(host).map(|login| (login, "TART_REGISTRY_USERNAME/PASSWORD"));
+        if login.is_none() {
+            match self.docker_login(host).await {
+                Ok(found) => login = found.map(|login| (login, "~/.docker/config.json")),
+                Err(problem) => problems.push(problem),
+            }
         }
-        let places = [
-            ("~/.docker/config.json", self.docker_login(host).await),
-            ("the keychain", self.keychain_login(host).await),
-        ];
-        for (from, result) in places {
-            match result {
-                Ok(Some((user, password))) => {
-                    return Found {
-                        login: Some(Login {
-                            user,
-                            password,
-                            from,
-                        }),
-                        problems,
-                    };
-                }
-                Ok(None) => {}
+        if login.is_none() {
+            match self.keychain_login(host).await {
+                Ok(found) => login = found.map(|login| (login, "the keychain")),
                 Err(problem) => problems.push(problem),
             }
         }
         Found {
-            login: None,
+            login: login.map(|((user, password), from)| Login {
+                user,
+                password,
+                from,
+            }),
             problems,
         }
     }
 
     async fn docker_login(&self, host: &str) -> Result<Option<(String, String)>, String> {
-        let Some(path) = dirs::home_dir().map(|home| home.join(".docker/config.json")) else {
+        let Some(path) = &self.docker_config else {
             return Ok(None);
         };
-        let config = match std::fs::read(&path) {
+        let config = match std::fs::read(path) {
             Ok(config) => config,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("can't read {}: {e}", path.display())),
@@ -174,7 +174,7 @@ impl Credentials {
             return Ok(None);
         }
         let find = |password: bool| {
-            let mut command = Command::new(SECURITY);
+            let mut command = Command::new(&self.security);
             command.args(["find-internet-password", "-s", host, "-r", "htps"]);
             command.args(["-l", KEYCHAIN_LABEL]);
             if password {
@@ -446,11 +446,45 @@ echo '{"ServerURL":"ghcr.io","Username":"user","Secret":"pa:ss"}'"#,
     #[tokio::test]
     async fn test_background_lookup_gives_up_on_a_helper_that_doesnt_answer() {
         let helper = FakeHelper::new("exec sleep 30");
-        let credentials = Credentials {
-            wait: Some(Duration::from_millis(100)),
-        };
+        let credentials = Credentials::new(Some(Duration::from_millis(100)));
         let error = helper.login(&credentials).await.unwrap_err();
         assert!(error.contains("didn't answer"), "{error}");
+    }
+
+    /// The keychain read can stop on a macOS prompt, so it mustn't run when docker's config already has the login.
+    #[tokio::test]
+    async fn test_docker_login_is_used_without_asking_the_keychain() {
+        let dir = std::env::temp_dir().join(format!("kuiper-credentials-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker_config = dir.join("config.json");
+        std::fs::write(
+            &docker_config,
+            r#"{"auths": {"registry.example.com": {"auth": "dXNlcjpwYTpzcw=="}}}"#,
+        )
+        .unwrap();
+        // a `security` that leaves a file behind when it's run, then has no such item
+        let asked = dir.join("asked");
+        let security = FakeHelper::new(&format!("touch '{}'; exit 44", asked.display()));
+        let credentials = Credentials {
+            wait: Some(Duration::from_secs(5)),
+            docker_config: Some(docker_config),
+            security: security.0.clone(),
+        };
+
+        let found = credentials.find("registry.example.com").await;
+        let login = found.login.expect("docker's login");
+        assert_eq!(
+            (login.user.as_str(), login.password.as_str(), login.from),
+            ("user", "pa:ss", "~/.docker/config.json")
+        );
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        assert!(!asked.exists(), "the keychain was asked");
+
+        // a host docker has nothing for goes on to the keychain
+        let found = credentials.find("other.example.com").await;
+        assert!(found.login.is_none());
+        assert_eq!(asked.exists(), cfg!(target_os = "macos"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
