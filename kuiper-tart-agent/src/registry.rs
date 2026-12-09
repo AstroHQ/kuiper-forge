@@ -2,10 +2,9 @@
 //! whether there's anything new before pulling.
 //!
 //! The digest is the sha256 of the manifest tart would fetch (same `Accept` type), which is the digest tart files the
-//! pulled image under in its cache (see [`cached_digest`]). Registries are reached anonymously, or with tart's own
-//! `TART_REGISTRY_USERNAME` / `TART_REGISTRY_PASSWORD` (and `TART_REGISTRY_HOSTNAME`) when they're set. Credentials
-//! tart finds in the Docker config or the keychain aren't read, so a private registry that needs them reports a check
-//! error, and an update then pulls anyway.
+//! pulled image under in its cache (see [`cached_digest`]). A registry that asks for a login gets the one tart would
+//! use (see [`crate::credentials`]). When the check still can't log in it reports a check error, and an update then
+//! pulls anyway.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +13,9 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
+use crate::credentials::Credentials;
 use crate::error::{Error, Result};
 
 /// The manifest type tart pulls
@@ -148,19 +149,6 @@ impl Challenge {
     }
 }
 
-/// tart's `TART_REGISTRY_USERNAME`/`PASSWORD`, for `host` (all hosts unless `TART_REGISTRY_HOSTNAME` names another)
-fn env_credentials(host: &str) -> Option<(String, String)> {
-    if let Ok(only) = std::env::var("TART_REGISTRY_HOSTNAME")
-        && only != host
-    {
-        return None;
-    }
-    Some((
-        std::env::var("TART_REGISTRY_USERNAME").ok()?,
-        std::env::var("TART_REGISTRY_PASSWORD").ok()?,
-    ))
-}
-
 /// How a request answers a registry's challenge
 enum Auth {
     Bearer(String),
@@ -170,16 +158,20 @@ enum Auth {
 /// The registries' OCI distribution API.
 pub struct OciRegistry {
     client: reqwest::Client,
+    credentials: Credentials,
 }
 
 impl OciRegistry {
-    pub fn new() -> Self {
+    pub fn new(credentials: Credentials) -> Self {
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .user_agent(concat!("kuiper-tart-agent/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { client }
+        Self {
+            client,
+            credentials,
+        }
     }
 
     async fn get_manifest(&self, url: &str, auth: Option<&Auth>) -> Result<reqwest::Response> {
@@ -196,15 +188,16 @@ impl OciRegistry {
     async fn authorization(&self, oci: &OciRef, challenge: &str) -> Result<Auth> {
         let challenge = Challenge::parse(challenge)
             .ok_or_else(|| Error::Registry(format!("Can't read {}'s auth challenge", oci.host)))?;
-        let credentials = env_credentials(&oci.host);
+        let found = self.credentials.find(&oci.host).await;
+        for problem in &found.problems {
+            warn!("Couldn't get {}'s login: {}", oci.host, problem);
+        }
         if challenge.scheme.eq_ignore_ascii_case("basic") {
-            let (user, password) = credentials.ok_or_else(|| {
-                Error::Registry(format!(
-                    "{} wants a login (set TART_REGISTRY_USERNAME/PASSWORD)",
-                    oci.host
-                ))
-            })?;
-            return Ok(Auth::Basic(user, password));
+            let note = found.note(&oci.host);
+            let login = found
+                .login
+                .ok_or_else(|| Error::Registry(format!("{} wants a login{note}", oci.host)))?;
+            return Ok(Auth::Basic(login.user, login.password));
         }
         if !challenge.scheme.eq_ignore_ascii_case("bearer") {
             return Err(Error::Registry(format!(
@@ -227,15 +220,16 @@ impl OciRegistry {
             }
         }
         let mut request = self.client.get(url);
-        if let Some((user, password)) = &credentials {
-            request = request.basic_auth(user, Some(password));
+        if let Some(login) = &found.login {
+            request = request.basic_auth(&login.user, Some(&login.password));
         }
         let response = request.send().await.map_err(registry_error)?;
         if !response.status().is_success() {
             return Err(Error::Registry(format!(
-                "{} refused a token: HTTP {}",
+                "{} refused a token: HTTP {}{}",
                 oci.host,
-                response.status()
+                response.status(),
+                found.note(&oci.host)
             )));
         }
         #[derive(serde::Deserialize)]
@@ -249,12 +243,6 @@ impl OciRegistry {
             .or(token.access_token)
             .ok_or_else(|| Error::Registry(format!("{} sent no token", oci.host)))?;
         Ok(Auth::Bearer(token))
-    }
-}
-
-impl Default for OciRegistry {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -392,7 +380,10 @@ mod tests {
     #[ignore = "needs network"]
     async fn test_live_ghcr_digest() {
         let image = "ghcr.io/cirruslabs/macos-sequoia-base:latest";
-        let digest = OciRegistry::new().digest(image).await.unwrap();
+        let digest = OciRegistry::new(Credentials::background())
+            .digest(image)
+            .await
+            .unwrap();
         assert!(
             digest.starts_with("sha256:") && digest.len() == 71,
             "{digest}"

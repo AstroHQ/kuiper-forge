@@ -43,6 +43,7 @@ axum = "0.8"
 hmac = "0.12"
 sha2 = "0.10"
 semver = "1.0.28"
+regex = "1.13"
 
 # Agent-specific dependencies
 toml = "0.9"
