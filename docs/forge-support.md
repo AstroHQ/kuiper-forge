@@ -172,9 +172,14 @@ sits idle until the earlier run finishes, and one made for a job that's then can
 waits forever.
 
 - `[provisioning] idle_runner_timeout_secs` (default 600, minimum 120, `0` disables).
-  On each 30s tick the fleet manager checks job-bound runners older than the timeout:
-  if the job is running the runner is marked started and not checked again; if it's
-  still waiting, or gone, the coordinator sends the agent `DestroyRunner` for the VM.
+  On each 30s tick the fleet manager checks job-bound runners idle longer than the
+  timeout: if the job is running the runner is marked started and not checked again; if
+  it's still waiting, or gone, the coordinator sends the agent `DestroyRunner` for the VM.
+- The idle clock starts when the agent reports the runner `Started`, so a slow clone or
+  boot isn't idle time. A runner that never reports `Started` is measured from its
+  creation less a 10 min boot grace, so a VM stuck booting still goes. Org, user and
+  instance runners with no repository recorded have their job looked up in the scope's
+  job list.
 - The job stays pending but gets no new runner until a backoff passes: the timeout the
   first time, doubling after each idle teardown, at most an hour. Idle teardowns don't
   count against the job's retries, and the agent's events for the destroyed VM aren't

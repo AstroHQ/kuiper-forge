@@ -14,8 +14,8 @@ Written on 2026-11-21 from the source and the merged PR / issue history. PR numb
 | Agent update release paging; failed page keeps last good | #75, 7a3d524 | agent_updates.rs:145-196 (U1) | port agent_updates.rs:394 |
 | Lost-VM 20 s grace | #38, cd27340 | runner_state.rs:346-384 (F9) | port runner_state.rs:488 |
 | Idle timeout: 600 s default, 120 s floor, backoff to 1 h | #38 | fleet.rs:53-70, 587-741 (F13) | port fleet.rs:2777, 2792; config.rs:1795 |
-| Open #49: idle clock from creation kills booting runners | open | fleet.rs:620-623 (F14) | new: slow-registering runner survives |
-| Open #48: repo-less (org/@user/instance) runners never idle out | open | fleet.rs:635-637 (F15) | new: org-scoped idle runner torn down |
+| #49: idle clock from creation killed booting runners | fixed in both (fleet.rs idle_for, idle.ex) | fleet.rs check_idle_runners (F14) | new: slow-registering runner survives |
+| #48: repo-less (org/@user/instance) runners never idled out | fixed in both (Forge::scope_job_status) | fleet.rs check_idle_runners (F15) | new: org-scoped idle runner torn down |
 | Drain idle pool runners from unavailable agents, 10 min boot grace | #40, a1ab136 | fleet.rs:2154-2254 (F16) | port fleet.rs:2876 |
 | Pool count from DB, exact label match (lockup ENG-4829) | #12, 6713129, f3e8dd4 | fleet.rs:2310-2346 (P3) | superset-label runner not counted |
 | Runner row before CreateRunner (no dangling forge runners) | #24, 84c231d | fleet.rs:1296-1309 (F3) | timeout cleans forge runner + row |

@@ -94,7 +94,8 @@ pub struct ProvisioningConfig {
     pub polling: Option<PollingConfig>,
 
     /// Seconds a job-bound runner may wait for its job to start before its VM is
-    /// destroyed (default: 600, `0` disables). Applies to Forgejo one-job runners,
+    /// destroyed (default: 600, `0` disables), counted from when the runner reports
+    /// `Started` (or from creation plus a 10 min boot grace if it never does). Applies to Forgejo one-job runners,
     /// whose job can stay "waiting" behind a concurrency group; the job is retried
     /// later with a growing delay. GitHub JIT runners aren't bound to one job, so
     /// they're left alone.
