@@ -8,21 +8,26 @@ use crate::forgejo::ForgejoClient;
 use axum::routing::get;
 use axum::{Json, Router};
 use kuiper_agent_proto::{AgentMessage, CommandAck, RunnerEvent};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 const AGENT: &str = "agent-1";
 const FORGE: &str = "fj";
 
-/// The org's job list: `h-wait` is held back (waiting), `h-run` is running.
-async fn serve_forgejo() -> String {
-    async fn org_jobs() -> Json<Value> {
-        Json(json!([
-            {"id": 1, "handle": "h-wait", "repo_id": 7, "runs_on": ["linux"], "status": "waiting", "name": "build"},
-            {"id": 2, "handle": "h-run", "repo_id": 7, "runs_on": ["linux"], "status": "running", "name": "test"}
-        ]))
-    }
+/// The org's job list: `h-wait` is held back (waiting), `h-run` is running. Each
+/// request for it is counted in `lookups`.
+async fn serve_forgejo(lookups: Arc<AtomicUsize>) -> String {
+    let org_jobs = move || {
+        lookups.fetch_add(1, Ordering::SeqCst);
+        async {
+            Json(json!([
+                {"id": 1, "handle": "h-wait", "repo_id": 7, "runs_on": ["linux"], "status": "waiting", "name": "build"},
+                {"id": 2, "handle": "h-run", "repo_id": 7, "runs_on": ["linux"], "status": "running", "name": "test"}
+            ]))
+        }
+    };
     let app = Router::new().route("/api/v1/orgs/lodge/actions/runners/jobs", get(org_jobs));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -35,14 +40,23 @@ struct Harness {
     pool: DbPool,
     /// VMs the agent was told to destroy
     destroyed: Arc<Mutex<Vec<String>>>,
+    /// Requests for the org's job list
+    lookups: Arc<AtomicUsize>,
     _temp: TempDir,
 }
 
 /// A fleet manager with the minimum idle timeout (120 s), one Forgejo forge scoped to
 /// the `lodge` org and one connected agent that accepts every DestroyRunner.
 async fn harness() -> Harness {
+    harness_with_timeout(120).await
+}
+
+/// [`harness`] with `idle_runner_timeout_secs` set to `idle_timeout_secs` (0 turns the
+/// idle check off).
+async fn harness_with_timeout(idle_timeout_secs: u64) -> Harness {
     let temp = TempDir::new().unwrap();
-    let url = serve_forgejo().await;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let url = serve_forgejo(lookups.clone()).await;
     let config_path = temp.path().join("config.toml");
     std::fs::write(
         &config_path,
@@ -63,7 +77,7 @@ scopes = ["lodge"]
 
 [provisioning]
 mode = "polling"
-idle_runner_timeout_secs = 120
+idle_runner_timeout_secs = {idle_timeout_secs}
 "#
         ),
     )
@@ -139,6 +153,7 @@ idle_runner_timeout_secs = 120
         fleet,
         pool,
         destroyed,
+        lookups,
         _temp: temp,
     }
 }
@@ -192,6 +207,10 @@ impl Harness {
             .await;
     }
 
+    fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+
     fn destroyed(&self) -> Vec<String> {
         let mut destroyed = self.destroyed.lock().unwrap().clone();
         destroyed.sort();
@@ -241,9 +260,26 @@ async fn runner_without_repository_is_checked_in_its_scope() {
         h.destroyed(),
         vec!["org-gone".to_string(), "org-waiting".to_string()]
     );
-    // a runner whose job was seen running isn't checked again
+    // a runner whose job was seen running isn't looked up again, and the two being
+    // destroyed aren't either
+    let lookups = h.lookups();
+    assert!(lookups > 0);
     h.fleet.check_idle_runners().await;
     assert_eq!(h.destroyed().len(), 2);
+    assert_eq!(h.lookups(), lookups);
+}
+
+#[tokio::test]
+async fn started_runner_isnt_remembered_when_idle_check_is_off() {
+    // Only the idle check prunes its bookkeeping, so with it off a Started must not
+    // record the runner: its name would stay for the coordinator's lifetime
+    let h = harness_with_timeout(0).await;
+    h.runner("pool-1", lodge(), Some("lodge/app"), "h-wait", 1)
+        .await;
+    h.started("pool-1").await;
+    h.fleet.runner_state.remove_runner("pool-1").await;
+    h.fleet.check_idle_runners().await;
+    assert!(h.fleet.idle.lock().unwrap().active_since.is_empty());
 }
 
 #[test]
