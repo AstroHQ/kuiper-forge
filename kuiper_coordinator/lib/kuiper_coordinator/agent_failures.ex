@@ -43,17 +43,7 @@ defmodule KuiperCoordinator.AgentFailures do
         message: to_string(message)
       })
 
-      keep =
-        from(f in Failure,
-          where: f.agent_id == ^agent_id,
-          order_by: [desc: f.occurred_at],
-          limit: @max_per_agent,
-          select: f.id
-        )
-
-      Repo.delete_all(
-        from(f in Failure, where: f.agent_id == ^agent_id and f.id not in subquery(keep))
-      )
+      prune(agent_id)
     end)
 
     :ok
@@ -61,6 +51,24 @@ defmodule KuiperCoordinator.AgentFailures do
     e ->
       Logger.warning("Failed to record agent failure for #{agent_id}: #{Exception.message(e)}")
       :ok
+  end
+
+  @doc "Trims `agent_id` to its newest #{@max_per_agent} failures. Returns how many went."
+  def prune(agent_id) do
+    keep =
+      from(f in Failure,
+        where: f.agent_id == ^agent_id,
+        order_by: [desc: f.occurred_at],
+        limit: @max_per_agent,
+        select: f.id
+      )
+
+    {n, _} =
+      Repo.delete_all(
+        from(f in Failure, where: f.agent_id == ^agent_id and f.id not in subquery(keep))
+      )
+
+    n
   end
 
   @doc "An agent's newest failures, newest first."

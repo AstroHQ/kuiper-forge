@@ -33,7 +33,7 @@ sets `KUIPER_DATA_DIR=/data`.
 | *(none)* / `start` | migrate (creating the database if it's missing), then serve |
 | `migrate` | only migrate |
 | `server` | serve without migrating |
-| `import_rust --sqlite /data/kuiper.db [--dry-run]` | migrate (creating the database), then copy agents, tokens, admins, API tokens and forges from Rust |
+| `import_rust --sqlite /data/kuiper.db [--dry-run]` | migrate (creating the database), then copy agents, tokens, admins, API tokens, forges and the history (logs, failures, run history, image schedules) from Rust |
 
 On a first launch with an empty `/data` it makes the CA and server cert there, as the Rust
 entrypoint does.
@@ -60,9 +60,9 @@ on the same server (`KUIPER_PHOENIX_DATABASE` names it). Phoenix never writes to
 
 ## The import
 
-Run it once, with the Rust coordinator stopped (so nothing changes under it) and the Rust env
-block in the environment, so env-configured forges (`KUIPER_GITHUB__*`, `KUIPER_PROVISIONING__*`)
-come across:
+Run it once, with the Rust coordinator stopped (so nothing changes under it), no runners left
+on it (runners and pending jobs aren't copied) and the Rust env block in the environment, so
+env-configured forges (`KUIPER_GITHUB__*`, `KUIPER_PROVISIONING__*`) come across:
 
 ```sh
 import_rust --sqlite /data/kuiper.db --config /data/config.toml --dry-run   # counts, forges, modes

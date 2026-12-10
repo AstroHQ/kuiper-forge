@@ -126,7 +126,7 @@ defmodule KuiperCoordinator.RustImport.Source do
     try do
       {:ok, cols} = Sqlite3.columns(db, stmt)
       {:ok, rows} = Sqlite3.fetch_all(db, stmt)
-      Enum.map(rows, &(cols |> Enum.zip(&1) |> Map.new()))
+      maps(cols, rows)
     after
       Sqlite3.release(db, stmt)
     end
@@ -134,6 +134,56 @@ defmodule KuiperCoordinator.RustImport.Source do
 
   def all({:postgres, pid}, sql) do
     %Postgrex.Result{columns: cols, rows: rows} = Postgrex.query!(pid, sql, [])
-    Enum.map(rows, &(cols |> Enum.zip(&1) |> Map.new()))
+    maps(cols, rows)
   end
+
+  @doc """
+  Folds a query's rows into `acc`, `size` rows at a time, so a big table never sits in memory.
+  `fun` gets a chunk (maps with string keys) and the accumulator.
+  """
+  @spec reduce_chunks(t(), String.t(), pos_integer(), acc, ([map()], acc -> acc)) :: acc
+        when acc: term()
+  def reduce_chunks({:sqlite, db}, sql, size, acc, fun) do
+    {:ok, stmt} = Sqlite3.prepare(db, sql)
+
+    try do
+      {:ok, cols} = Sqlite3.columns(db, stmt)
+      sqlite_chunks(db, stmt, cols, size, acc, fun)
+    after
+      Sqlite3.release(db, stmt)
+    end
+  end
+
+  def reduce_chunks({:postgres, pid}, sql, size, acc, fun) do
+    # a cursor only lives inside a transaction
+    {:ok, acc} =
+      Postgrex.transaction(
+        pid,
+        fn conn ->
+          query = Postgrex.prepare!(conn, "", sql)
+
+          conn
+          |> Postgrex.stream(query, [], max_rows: size)
+          |> Enum.reduce(acc, fn
+            %Postgrex.Result{rows: []}, acc -> acc
+            %Postgrex.Result{rows: rows}, acc -> fun.(maps(query.columns, rows), acc)
+          end)
+        end,
+        timeout: :infinity
+      )
+
+    acc
+  end
+
+  defp sqlite_chunks(db, stmt, cols, size, acc, fun) do
+    case Sqlite3.multi_step(db, stmt, size) do
+      {:rows, rows} -> sqlite_chunks(db, stmt, cols, size, fun.(maps(cols, rows), acc), fun)
+      {:done, []} -> acc
+      {:done, rows} -> fun.(maps(cols, rows), acc)
+      :busy -> raise Exqlite.Error, message: "the database is busy"
+      {:error, reason} -> raise Exqlite.Error, message: to_string(reason)
+    end
+  end
+
+  defp maps(cols, rows), do: Enum.map(rows, &(cols |> Enum.zip(&1) |> Map.new()))
 end

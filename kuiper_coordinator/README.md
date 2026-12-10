@@ -158,13 +158,18 @@ bin/import_rust --from postgres://kuiper@db/kuiper --config /etc/kuiper/config.t
   provisioning settings and label mappings. The one global mode becomes a mode per forge: in
   webhook mode the webhook forge takes deliveries and the others poll; in fixed capacity the
   first forge fills the pools and the others poll. The dry run lists each forge with its mode.
-- Not imported: runners, pending jobs, sessions, agent logs, failures and run history. They're
-  short-lived and rebuild themselves.
+- The history comes too: agent logs, agent failures, run history (the metrics page) and
+  image-update schedules. Rows past Phoenix's own retention (7 days of logs,
+  `KUIPER_METRICS_RETENTION_DAYS` of run history) aren't copied.
+- Not imported: runners, pending jobs and admin sessions. Run the import with no runners on the
+  Rust side; the report says so when the Rust database still holds some. Phoenix finds queued
+  jobs again on its own scan, and admins log in again.
 - `--dry-run` prints the counts and writes nothing. A real run writes everything in one
   transaction.
 - Rerunning is safe. What Phoenix already has is left alone, and if it differs it's reported as
-  a conflict (`bin/import_rust` exits 2 then, 1 on an error). The one change a rerun makes is a revocation
-  done on the Rust side since. What Phoenix removed after an import, like a used registration
+  a conflict (`bin/import_rust` exits 2 then, 1 on an error). A rerun brings over a revocation
+  done on the Rust side since, and history that is new there (log lines only when they're newer
+  than the lines Phoenix holds for that agent). What Phoenix removed after an import, like a used registration
   token or a deleted user, isn't brought back.
 - The output never shows a secret: tokens show as their prefix.
 
