@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.9.3 - 2026-12-10
+#### Bug Fixes
+- **(kuiper-forge)** record a runner's Started time only while the idle check runs - (8bf94b3) - *jfro*
+- **(kuiper-forge)** idle clock starts at runner Started; idle-check repo-less runners - (a9e7433) - *jfro*
+
+- - -
 ## v0.9.2 - 2026-12-08
 #### Features
 - **(kuiper-forge)** image digest check - Update available, Check now - (073ea0e) - *jfro*

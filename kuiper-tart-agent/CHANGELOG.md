@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file. See [conven
 
 - - -
 
+## v0.7.4 - 2026-12-10
+#### Bug Fixes
+- **(kuiper-tart-agent)** never prune a runner log while its job is still writing it - (6e4e6e2) - *jfro*
+- **(kuiper-tart-agent)** cap runner logs and empty launchd logs so the logs dir stays bounded - (25bf37f) - *jfro*
+
+- - -
 ## v0.7.3 - 2026-12-09
 #### Bug Fixes
 - **(kuiper-tart-agent)** ask the keychain only when no earlier login was found - (4da73e7) - *jfro*
