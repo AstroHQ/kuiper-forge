@@ -253,6 +253,9 @@ defmodule KuiperCoordinator.Agents do
 
   @log_retention_days 7
 
+  @doc "Days a stored log line is kept."
+  def log_retention_days, do: @log_retention_days
+
   @doc """
   Stores an uploaded batch (agent_logs.rs insert_batch): a WARN marker just before the first line
   when the agent dropped lines, unknown levels as INFO, target and message capped at a UTF-8

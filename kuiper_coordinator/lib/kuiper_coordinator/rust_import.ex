@@ -1,14 +1,17 @@
 defmodule KuiperCoordinator.RustImport do
   @moduledoc """
-  Brings a Rust coordinator's identities and config into Phoenix, so switching over needs no
-  re-registration (`mix kuiper.import_rust`, `KuiperCoordinator.Release.import_rust/2`).
+  Brings a Rust coordinator's identities, config and history into Phoenix, so switching over
+  needs no re-registration and the admin pages keep their past (`mix kuiper.import_rust`,
+  `KuiperCoordinator.Release.import_rust/2`).
 
   From the Rust database: registered agents (revocations kept, so existing certs from the shared
   CA keep working and revoked ones stay revoked), unexpired registration tokens, admin users
-  (their Argon2id hashes verify as they are) and API tokens (the same SHA-256). From config.toml,
-  if given: forges with their secrets, provisioning settings and label mappings
-  (`KuiperCoordinator.RustImport.Config`). Short-lived state (runners, pending jobs, sessions,
-  logs, failures, run history) is left behind (D71).
+  (their Argon2id hashes verify as they are), API tokens (the same SHA-256), image-update
+  schedules, and the history: agent logs, agent failures and run history
+  (`KuiperCoordinator.RustImport.History`). From config.toml, if given: forges with their
+  secrets, provisioning settings and label mappings (`KuiperCoordinator.RustImport.Config`).
+  Runners, pending jobs and admin sessions are left behind: the import expects a Rust
+  coordinator with no runners, and Phoenix finds queued jobs again on its own scan.
 
   It can be rerun: rows are matched by natural key (agent id, token, username, token hash, forge
   name). A row Phoenix already has is left as it is; if it differs it's reported as a conflict.
@@ -19,22 +22,32 @@ defmodule KuiperCoordinator.RustImport do
   Nothing in the report is a secret: tokens show as their prefix.
   """
   import Ecto.Query
+  import KuiperCoordinator.RustImport.Value
   require Logger
 
   alias KuiperCoordinator.{Agents, Forges, Repo}
   alias KuiperCoordinator.Admin.{ApiToken, User}
   alias KuiperCoordinator.Agents.{Agent, RegistrationToken}
   alias KuiperCoordinator.Forges.{Forge, Settings}
-  alias KuiperCoordinator.RustImport.{Config, Source}
+  alias KuiperCoordinator.ImageUpdates.Schedule
+  alias KuiperCoordinator.RustImport.{Config, History, Source}
 
   @kinds [
     agents: "agents",
     registration_tokens: "registration tokens",
     admin_users: "admin users",
     api_tokens: "api tokens",
+    image_schedules: "image schedules",
     forges: "forges",
     settings: "provisioning settings",
     label_mappings: "label mappings"
+  ]
+
+  @history [
+    agent_logs: "agent log lines",
+    agent_failures: "agent failures",
+    runner_runs: "runner runs",
+    job_runs: "job runs"
   ]
 
   @type item :: %{
@@ -59,16 +72,18 @@ defmodule KuiperCoordinator.RustImport do
          {:ok, config} <- Config.load(opts[:config], opts[:env] || System.get_env()),
          {:ok, source} <- Source.open(from) do
       try do
-        with {:ok, items} <- plan(source, config) do
-          report = %{
-            from: Source.describe(from),
-            config: opts[:config],
-            env_config: config != nil,
-            dry_run: dry_run,
-            items: items
-          }
-
-          if dry_run, do: {:ok, report}, else: with(:ok <- apply_items(items), do: {:ok, report})
+        with {:ok, items} <- plan(source, config),
+             {:ok, history} <- write(items, source, dry_run) do
+          {:ok,
+           %{
+             from: Source.describe(from),
+             config: opts[:config],
+             env_config: config != nil,
+             dry_run: dry_run,
+             items: items,
+             history: history,
+             left: left_behind(source)
+           }}
         end
       after
         Source.close(source)
@@ -182,7 +197,18 @@ defmodule KuiperCoordinator.RustImport do
         Enum.map(rows.("registered_agents"), &plan_agent(&1, ledger)) ++
           Enum.map(rows.("registration_tokens"), &plan_token(&1, ledger)) ++
           Enum.map(rows.("admin_users"), &plan_admin(&1, ledger)) ++
-          Enum.map(rows.("api_tokens"), &plan_api_token(&1, ledger)) ++
+          Enum.map(rows.("api_tokens"), &plan_api_token(&1, ledger))
+
+      # a skipped agent is one Phoenix removed
+      agents =
+        for %{kind: :agents, label: id, action: a} <- items,
+            a != :skipped,
+            into: MapSet.new(),
+            do: id
+
+      items =
+        items ++
+          Enum.map(rows.("agent_image_schedules"), &plan_schedule(&1, agents)) ++
           plan_config(config, ledger)
 
       {:ok, items}
@@ -350,6 +376,37 @@ defmodule KuiperCoordinator.RustImport do
     end
   end
 
+  defp plan_schedule(row, agents) do
+    id = row["agent_id"]
+    attrs = %{enabled: truthy(row["enabled"]), interval_hours: row["interval_hours"]}
+    cs = Schedule.changeset(%Schedule{agent_id: id}, attrs)
+    wanted = Ecto.Changeset.apply_changes(cs)
+
+    case Repo.get(Schedule, id) do
+      nil ->
+        cond do
+          # Phoenix can hold an agent the Rust database has since purged
+          not (MapSet.member?(agents, id) or
+                   Repo.exists?(from(a in Agent, where: a.agent_id == ^id))) ->
+            item(:image_schedules, id, :skipped, "its agent isn't in Phoenix")
+
+          not cs.valid? ->
+            item(:image_schedules, id, :conflict, "not valid in Phoenix: #{errors(cs)}")
+
+          true ->
+            times = [last_run_at: time(row["last_run_at"]), next_run_at: time(row["next_run_at"])]
+            item(:image_schedules, id, :new, nil, fn -> Repo.insert!(struct!(wanted, times)) end)
+        end
+
+      %Schedule{enabled: e, interval_hours: h}
+      when e == wanted.enabled and h == wanted.interval_hours ->
+        item(:image_schedules, id, :unchanged)
+
+      _ ->
+        item(:image_schedules, id, :conflict, "Phoenix has its own; kept Phoenix's")
+    end
+  end
+
   defp plan_config(nil, _ledger), do: []
 
   defp plan_config(config, ledger) do
@@ -499,22 +556,47 @@ defmodule KuiperCoordinator.RustImport do
 
   ## applying
 
-  defp apply_items(items) do
+  defp write(items, source, dry_run) do
+    if dry_run, do: {:ok, History.copy(source, true)}, else: commit(items, source)
+  rescue
+    e in [Exqlite.Error, ArgumentError] ->
+      {:error, "reading the Rust database failed, nothing written: #{Exception.message(e)}"}
+  end
+
+  defp commit(items, source) do
+    # the history can take minutes, past the default transaction timeout
     result =
-      Repo.transaction(fn ->
-        for %{apply: f} when is_function(f) <- items, do: f.()
+      Repo.transaction(
+        fn ->
+          for %{apply: f} when is_function(f) <- items, do: f.()
 
-        keys = for %{action: a, ledger: k} when a == :new and is_binary(k) <- items, do: %{key: k}
+          keys =
+            for %{action: a, ledger: k} when a == :new and is_binary(k) <- items, do: %{key: k}
 
-        keys
-        |> Enum.chunk_every(1000)
-        |> Enum.each(&Repo.insert_all("rust_imports", &1, on_conflict: :nothing))
-      end)
+          keys
+          |> Enum.chunk_every(1000)
+          |> Enum.each(&Repo.insert_all("rust_imports", &1, on_conflict: :nothing))
+
+          History.copy(source, false)
+        end,
+        timeout: :infinity
+      )
 
     case result do
-      {:ok, _} -> :ok
+      {:ok, history} -> {:ok, history}
       {:error, msg} -> {:error, "import rolled back, nothing written: #{msg}"}
     end
+  end
+
+  # what the Rust database holds that no import brings over
+  defp left_behind(source) do
+    tables = Source.tables(source)
+
+    for {table, name} <- [{"active_runners", "runners"}, {"pending_webhook_jobs", "pending jobs"}],
+        MapSet.member?(tables, table),
+        [%{"n" => n}] = Source.all(source, "SELECT count(*) AS n FROM #{table}"),
+        n > 0,
+        do: {name, n}
   end
 
   ## report
@@ -542,6 +624,27 @@ defmodule KuiperCoordinator.RustImport do
         "#{name}: #{Enum.join(parts, ", ")}"
       end
 
+    history =
+      for %{kind: kind} = t <- r[:history] || [] do
+        parts = for a <- [:new, :unchanged, :skipped], t[a] > 0, do: "#{t[a]} #{a}"
+        parts = if parts == [], do: ["none"], else: parts
+        notes = if t.notes == [], do: "", else: " (#{Enum.join(t.notes, "; ")})"
+        "#{@history[kind]}: #{Enum.join(parts, ", ")}#{notes}"
+      end
+
+    left =
+      case r[:left] || [] do
+        [] ->
+          []
+
+        left ->
+          [
+            "not imported: " <>
+              Enum.map_join(left, ", ", fn {name, n} -> "#{name} (#{n})" end) <>
+              "; the import expects a Rust coordinator with no runners"
+          ]
+      end
+
     details =
       for %{note: n} = i <- items, n != nil or i.action == :conflict do
         "  #{i.action} #{singular(i.kind)} #{i.label}: #{n}"
@@ -549,13 +652,14 @@ defmodule KuiperCoordinator.RustImport do
 
     forges = for %{kind: :forges, action: :new, label: l} <- items, do: "  new forge #{l}"
 
-    Enum.intersperse([head | counts] ++ forges ++ details, "\n") ++ ["\n"]
+    Enum.intersperse([head | counts] ++ history ++ left ++ forges ++ details, "\n") ++ ["\n"]
   end
 
   defp singular(:agents), do: "agent"
   defp singular(:registration_tokens), do: "token"
   defp singular(:admin_users), do: "admin user"
   defp singular(:api_tokens), do: "api token"
+  defp singular(:image_schedules), do: "image schedule"
   defp singular(:forges), do: "forge"
   defp singular(:settings), do: "settings"
   defp singular(:label_mappings), do: "label mappings"
@@ -567,34 +671,6 @@ defmodule KuiperCoordinator.RustImport do
 
   defp ledger_key(kind, natural),
     do: kind <> ":" <> (:crypto.hash(:sha256, natural) |> Base.encode16(case: :lower))
-
-  defp truthy(v), do: v in [1, true, "1", "true"]
-
-  defp labels(nil), do: []
-  defp labels(list) when is_list(list), do: list
-
-  defp labels(text) when is_binary(text) do
-    case Jason.decode(text) do
-      {:ok, list} when is_list(list) -> list
-      _ -> text |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
-    end
-  end
-
-  # Rust stores chrono's to_rfc3339 text (nanoseconds, an offset)
-  defp time(nil), do: nil
-  defp time(""), do: nil
-
-  defp time(text) when is_binary(text) do
-    case DateTime.from_iso8601(text) do
-      {:ok, dt, _} ->
-        DateTime.truncate(dt, :microsecond) |> to_usec()
-
-      _ ->
-        raise ArgumentError, "the Rust database has a time Phoenix can't read: #{inspect(text)}"
-    end
-  end
-
-  defp to_usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
 
   defp errors(%Ecto.Changeset{} = cs) do
     cs

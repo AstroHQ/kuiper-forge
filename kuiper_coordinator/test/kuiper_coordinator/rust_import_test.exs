@@ -8,9 +8,11 @@ defmodule KuiperCoordinator.RustImportTest do
   require Logger
 
   alias Exqlite.Sqlite3
-  alias KuiperCoordinator.{Admin, Agents, Forges, RustImport}
+  alias KuiperCoordinator.{Admin, Agents, Forges, ImageUpdates, RustImport}
   alias KuiperCoordinator.Admin.ApiTokens
-  alias KuiperCoordinator.Agents.{Agent, RegistrationToken}
+  alias KuiperCoordinator.AgentFailures.Failure
+  alias KuiperCoordinator.Agents.{Agent, LogLine, RegistrationToken}
+  alias KuiperCoordinator.RunHistory.{JobRun, RunnerRun}
 
   @rust_migrations Path.expand("../../../kuiper-forge/migrations", __DIR__)
 
@@ -87,7 +89,15 @@ defmodule KuiperCoordinator.RustImportTest do
     assert out =~ ~r/admin users: 1 new/
     assert out =~ ~r/api tokens: 1 new/
     assert out =~ ~r/forges: 2 new/
+    assert out =~ ~r/image schedules: 1 new, 1 skipped/
+    assert out =~ ~r/agent log lines: 2 new, 1 unchanged/
+    assert out =~ ~r/agent failures: 1 new, 1 skipped/
+    assert out =~ ~r/runner runs: 1 new/
+    assert out =~ ~r/job runs: 1 new/
     refute_secrets(out)
+
+    for schema <- [LogLine, Failure, RunnerRun, JobRun, ImageUpdates.Schedule],
+        do: assert(Repo.aggregate(schema, :count) == 0)
 
     assert Repo.aggregate(Agent, :count) == 0
     assert Repo.aggregate(RegistrationToken, :count) == 0
@@ -181,6 +191,232 @@ defmodule KuiperCoordinator.RustImportTest do
     assert {:ok, _, _} = Admin.login("jeremy", "phoenix-pw-22", %{})
     refute Agents.valid_agent?("agent-live")
     assert Repo.aggregate(Agent, :count) == 2
+  end
+
+  test "imports logs, failures, run history and image schedules", %{url: url} do
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    # the line Rust stored twice is one line, and the one past retention stays behind
+    assert out =~ "agent log lines: 2 new, 1 unchanged (1 older than 7 days not copied)"
+    assert [l1, l2] = Agents.recent_logs("agent-live", 5, nil, 10) |> Enum.reverse()
+    assert {l1.seq, l1.level, l1.message} == {1, 3, "vm started"}
+    assert {l2.seq, l2.level, l2.target} == {2, 1, "kuiper_tart_agent"}
+    # retention goes by when the agent logged it, not by when it was imported
+    assert DateTime.to_unix(l1.inserted_at, :microsecond) == l1.ts
+
+    assert out =~ "agent failures: 1 new, 1 skipped (1 with an id Phoenix can't read)"
+    assert [f] = Repo.all(Failure)
+    assert f.id == "b3b0c9f2-5c1e-4a7d-8f0a-1c2d3e4f5a6b"
+    assert {f.agent_id, f.kind, f.job_key} == {"agent-live", "runner_failed", "github:123"}
+    assert DateTime.compare(f.occurred_at, ~U[2026-11-20 09:00:00.123456Z]) == :eq
+
+    assert out =~ "runner runs: 1 new (1 older than the 90 day retention not copied)"
+    assert [run] = Repo.all(RunnerRun)
+    assert run.runner_name == "mac-mini-1-ab12cd34" and run.job_key == "github:123"
+    assert run.labels == ["macos", "arm64"]
+    assert run.steps == %{"boot" => 4200, "job" => 30_000}
+    assert run.outcome == "completed" and run.install_source == "hit"
+    assert run.finished_at - run.requested_at == 50_000
+
+    assert out =~ "job runs: 1 new"
+    assert [job] = Repo.all(JobRun)
+    assert job.job_key == "github:123" and job.forge == "gh"
+    assert {job.conclusion, job.outcome, job.attempts} == {"success", "ran", 1}
+    assert job.labels == ["self-hosted", "macos"]
+
+    # the schedule of an agent Rust no longer has stays behind
+    assert out =~ "image schedules: 1 new, 1 skipped"
+    assert s = ImageUpdates.get_schedule("agent-live")
+    assert s.enabled and s.interval_hours == 12
+    assert DateTime.compare(s.next_run_at, ~U[2027-01-01 00:00:00Z]) == :eq
+    refute ImageUpdates.get_schedule("agent-gone")
+  end
+
+  test "a rerun copies only the history that is new on the Rust side", %{db: db, url: url} do
+    {:ok, _} = RustImport.run(from: url)
+
+    # Phoenix runs for a while and stores a line of its own
+    now = System.os_time(:microsecond)
+    :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
+    Repo.update_all(ImageUpdates.Schedule, set: [interval_hours: 48])
+
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~ "agent log lines: 3 unchanged"
+    assert out =~ "agent failures: 1 unchanged, 1 skipped"
+    assert out =~ "runner runs: 1 unchanged"
+    assert out =~ "job runs: 1 unchanged"
+    assert out =~ ~r/image schedules: 1 skipped, 1 conflict/
+    assert Repo.aggregate(LogLine, :count) == 3
+    assert ImageUpdates.get_schedule("agent-live").interval_hours == 48
+
+    # an agent that stayed on Rust kept logging there, and a job finished
+    later = now + 1_000_000
+
+    sqlite!(db, """
+    INSERT INTO agent_logs (agent_id, ts, seq, level, target, message)
+    VALUES ('agent-live', #{later}, 3, 3, 'kuiper_tart_agent', 'after the first import')
+    """)
+
+    sqlite!(db, """
+    INSERT INTO job_runs (job_id, forge, labels, queued_at, seen_at, attempts)
+    VALUES ('github:124', 'gh', '[]', #{div(now, 1000)}, #{div(now, 1000)}, 0)
+    """)
+
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~ "agent log lines: 1 new, 3 unchanged"
+    assert out =~ "job runs: 1 new, 1 unchanged"
+
+    assert [%{message: "after the first import"} | _] =
+             Agents.recent_logs("agent-live", 5, nil, 1)
+  end
+
+  test "the first history import brings an agent's Rust logs in beside Phoenix's own", %{url: url} do
+    # agents moved to Phoenix before the history was imported
+    now = System.os_time(:microsecond)
+    :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
+
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~ "agent log lines: 2 new, 1 unchanged"
+
+    assert ["from phoenix", "boot failed", "vm started"] =
+             Agents.recent_logs("agent-live", 5, nil, 10) |> Enum.map(& &1.message)
+  end
+
+  test "imported log lines share the per-agent cap with Phoenix's own", %{url: url} do
+    Application.put_env(:kuiper_coordinator, :agent_log_max_lines, 2)
+    on_exit(fn -> Application.delete_env(:kuiper_coordinator, :agent_log_max_lines) end)
+
+    now = System.os_time(:microsecond)
+    :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
+
+    line =
+      "agent log lines: 2 new, 1 unchanged (1 older than 7 days not copied; 1 over the per-agent line cap trimmed, oldest first)"
+
+    # the dry run says what the import then does
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ line
+
+    assert {:ok, report} = RustImport.run(from: url)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ line
+
+    # the oldest line by the agent's clock went, not the one Phoenix stored first
+    assert ["from phoenix", "boot failed"] =
+             Agents.recent_logs("agent-live", 5, nil, 10) |> Enum.map(& &1.message)
+  end
+
+  test "a dry run counts a line Rust stored twice once, wherever the copies sit", %{
+    db: db,
+    url: url
+  } do
+    # the copy reads in chunks: these put the fixture's two copies either side of the first chunk's end
+    base = System.os_time(:microsecond) - 3_600_000_000
+
+    sqlite!(db, """
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 498)
+    INSERT INTO agent_logs (agent_id, ts, seq, level, target, message)
+    SELECT 'agent-live', #{base} + x, 0, 3, 't', 'filler' FROM n
+    """)
+
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~
+             "agent log lines: 500 new, 1 unchanged"
+
+    assert {:ok, report} = RustImport.run(from: url)
+
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~
+             "agent log lines: 500 new, 1 unchanged"
+
+    assert Repo.aggregate(LogLine, :count) == 500
+  end
+
+  test "imported failures share the per-agent cap with Phoenix's own", %{url: url} do
+    for _ <- 1..100,
+        do: KuiperCoordinator.AgentFailures.record("agent-live", :runner_lost, nil, nil, "lost")
+
+    note = "1 over the per-agent cap trimmed, oldest first"
+
+    # the dry run says what the import then does
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ note
+
+    assert {:ok, report} = RustImport.run(from: url)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ note
+
+    assert Repo.aggregate(Failure, :count) == 100
+    refute Repo.get(Failure, "b3b0c9f2-5c1e-4a7d-8f0a-1c2d3e4f5a6b")
+  end
+
+  test "run history text longer than Phoenix's columns is cut, not refused", %{db: db, url: url} do
+    now_ms = System.os_time(:millisecond)
+
+    # an accented letter as two code points: one grapheme each, so a grapheme count would let double through
+    name = String.duplicate("e\u0301", 300)
+    pool = String.duplicate("label,", 60)
+
+    sqlite!(db, """
+    INSERT INTO runner_runs (runner_name, agent_id, hostname, agent_type, job_name, pool, labels, requested_at)
+    VALUES ('mac-mini-1-long0000', 'agent-live', 'mac-mini-1', 'tart', '#{name}', '#{pool}', '[]', #{now_ms})
+    """)
+
+    assert {:ok, _} = RustImport.run(from: url)
+
+    run = Repo.get!(RunnerRun, "mac-mini-1-long0000")
+    assert length(String.codepoints(run.job_name)) == 255
+    assert String.length(run.pool) == 255
+  end
+
+  test "a schedule comes over for an agent only Phoenix still has", %{url: url} do
+    Repo.insert!(%Agent{
+      agent_id: "agent-gone",
+      hostname: "mac-mini-9",
+      agent_type: "tart",
+      labels: [],
+      max_vms: 1,
+      serial_number: "aa11",
+      expires_at: ~U[2027-11-01 00:00:00.000000Z]
+    })
+
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~ "image schedules: 2 new"
+    assert ImageUpdates.get_schedule("agent-gone").interval_hours == 24
+  end
+
+  test "the report names runners and pending jobs the Rust database still holds", %{
+    db: db,
+    url: url
+  } do
+    sqlite!(db, """
+    INSERT INTO active_runners (runner_name, agent_id, vm_name, runner_scope, created_at)
+    VALUES ('mac-mini-1-ffff0000', 'agent-live', 'mac-mini-1-ffff0000', 'astro', '2026-11-20T10:00:00+00:00')
+    """)
+
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~
+             "not imported: runners (1); the import expects a Rust coordinator with no runners"
+  end
+
+  test "a history row Phoenix can't read stops the import and writes nothing", %{db: db, url: url} do
+    sqlite!(db, """
+    INSERT INTO agent_failures (id, agent_id, occurred_at, kind, message)
+    VALUES ('0d6c1e2b-2f7a-4d3c-9a51-8c1f0b9e3a4f', 'agent-live', 'yesterday', 'runner_lost', 'gone')
+    """)
+
+    assert {:error, msg} = RustImport.run(from: url)
+    assert msg =~ "nothing written" and msg =~ "yesterday"
+    assert Repo.aggregate(Agent, :count) == 0
+    assert Repo.aggregate(LogLine, :count) == 0
   end
 
   test "polling settings the Rust coordinator takes import and rerun clean", %{
@@ -422,7 +658,19 @@ defmodule KuiperCoordinator.RustImportTest do
     assert out =~ ~r/agents: 2 new/
     assert Repo.get!(Agent, "agent-revoked").revoked_at
     assert {:ok, _, _} = Admin.login("jeremy", @rust_admin_pw, %{})
+
+    # the history comes through a Postgres cursor
+    assert out =~ "agent log lines: 2 new, 1 unchanged"
+    assert out =~ "runner runs: 1 new"
+    assert Repo.aggregate(LogLine, :count) == 2
+    assert Repo.get!(RunnerRun, "mac-mini-1-ab12cd34").steps == %{"boot" => 4200, "job" => 30_000}
+    assert Repo.get!(JobRun, "github:123").outcome == "ran"
+    assert Repo.get!(Failure, "b3b0c9f2-5c1e-4a7d-8f0a-1c2d3e4f5a6b").kind == "runner_failed"
+    assert ImageUpdates.get_schedule("agent-live").interval_hours == 12
   end
+
+  defp log_record(ts, seq, message),
+    do: %{timestamp_micros: ts, seq: seq, level: "INFO", target: "t", message: message}
 
   defp refute_secrets(out) do
     for s <- [
@@ -452,6 +700,9 @@ defmodule KuiperCoordinator.RustImportTest do
 
   defp fixture_rows do
     future = "2027-11-01T00:00:00+00:00"
+    now_us = System.os_time(:microsecond)
+    now_ms = div(now_us, 1000)
+    day_ms = 86_400_000
 
     [
       """
@@ -480,6 +731,43 @@ defmodule KuiperCoordinator.RustImportTest do
       """
       INSERT INTO admin_sessions (session_id, username, created_at, expires_at)
       VALUES ('s1', 'jeremy', '2026-11-20T10:00:00+00:00', '#{future}')
+      """,
+      # Rust has no unique key on a log line, so the same line can be there twice
+      """
+      INSERT INTO agent_logs (agent_id, ts, seq, level, target, message)
+      VALUES ('agent-live', #{now_us - 3_000_000}, 1, 3, 'kuiper_tart_agent', 'vm started'),
+      ('agent-live', #{now_us - 2_000_000}, 2, 1, 'kuiper_tart_agent', 'boot failed'),
+      ('agent-live', #{now_us - 2_000_000}, 2, 1, 'kuiper_tart_agent', 'boot failed'),
+      ('agent-live', #{now_us - 8 * day_ms * 1000}, 1, 3, 'kuiper_tart_agent', 'last week')
+      """,
+      """
+      INSERT INTO agent_failures (id, agent_id, occurred_at, kind, runner_name, job_id, message)
+      VALUES ('b3b0c9f2-5c1e-4a7d-8f0a-1c2d3e4f5a6b', 'agent-live', '2026-11-20T09:00:00.123456789+00:00',
+        'runner_failed', 'mac-mini-1-ab12cd34', 'github:123', 'boot timed out'),
+      ('not-a-uuid', 'agent-live', '2026-11-20T09:00:00+00:00', 'runner_lost', NULL, NULL, 'gone')
+      """,
+      """
+      INSERT INTO runner_runs (runner_name, agent_id, hostname, agent_type, forge, job_id, repository,
+        workflow_name, job_name, labels, requested_at, acked_at, started_at, job_started_at, finished_at,
+        outcome, image, steps, install_source)
+      VALUES ('mac-mini-1-ab12cd34', 'agent-live', 'mac-mini-1', 'tart', 'gh', 'github:123', 'astro/app',
+        'CI', 'build', '["macos","arm64"]', #{now_ms - 60_000}, #{now_ms - 59_000}, #{now_ms - 50_000},
+        #{now_ms - 45_000}, #{now_ms - 10_000}, 'completed', 'ghcr.io/astro/macos:latest',
+        '{"boot":4200,"job":30000}', 'hit'),
+      ('mac-mini-1-00000000', 'agent-live', 'mac-mini-1', 'tart', 'gh', NULL, NULL,
+        NULL, NULL, '[]', #{now_ms - 100 * day_ms}, NULL, NULL, NULL, NULL, 'destroyed', NULL, NULL, NULL)
+      """,
+      """
+      INSERT INTO job_runs (job_id, forge, repository, workflow_name, job_name, labels, queued_at, seen_at,
+        first_runner_at, started_at, completed_at, conclusion, runner_name, attempts, outcome)
+      VALUES ('github:123', 'gh', 'astro/app', 'CI', 'build', '["self-hosted","macos"]', #{now_ms - 62_000},
+        #{now_ms - 61_000}, #{now_ms - 60_000}, #{now_ms - 45_000}, #{now_ms - 10_000}, 'success',
+        'mac-mini-1-ab12cd34', 1, 'ran')
+      """,
+      """
+      INSERT INTO agent_image_schedules (agent_id, enabled, interval_hours, last_run_at, next_run_at)
+      VALUES ('agent-live', 1, 12, '2026-11-20T00:00:00+00:00', '2027-01-01T00:00:00+00:00'),
+      ('agent-gone', 1, 24, NULL, NULL)
       """
     ]
   end
