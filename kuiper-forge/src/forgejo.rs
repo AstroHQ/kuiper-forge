@@ -551,7 +551,11 @@ impl Forge for ForgejoClient {
 
     async fn get_job_status(&self, repo: &str, job_id: &str) -> Result<Option<String>> {
         let scope = self.scope_for_repo(repo)?;
-        let jobs = self.list_scope_jobs(&scope).await?;
+        self.scope_job_status(&scope, job_id).await
+    }
+
+    async fn scope_job_status(&self, scope: &RunnerScope, job_id: &str) -> Result<Option<String>> {
+        let jobs = self.list_scope_jobs(scope).await?;
         // Finished and cancelled jobs aren't listed; their handle is gone
         Ok(jobs
             .into_iter()
@@ -926,6 +930,15 @@ mod tests {
             forge.get_job_status("lodge/app", "gone").await.unwrap(),
             None
         );
+        // a runner without a repository is looked up in its scope's jobs (#48)
+        let lodge = RunnerScope::Organization {
+            name: "lodge".into(),
+        };
+        assert_eq!(
+            forge.scope_job_status(&lodge, "h-wait").await.unwrap(),
+            Some("queued".to_string())
+        );
+        assert_eq!(forge.scope_job_status(&lodge, "gone").await.unwrap(), None);
         // a repo outside the org scopes is asked at repo scope; errors aren't "not found"
         let err = forge.get_job_status("bad/repo", "x").await.unwrap_err();
         assert!(format!("{err:#}").contains("must own the scope"), "{err:#}");

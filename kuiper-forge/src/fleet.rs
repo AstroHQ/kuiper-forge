@@ -39,6 +39,9 @@ const IDLE_DESTROY_RETRY: Duration = Duration::from_secs(120);
 /// How long late events for a torn-down idle runner are ignored.
 const TORN_DOWN_MEMORY: Duration = Duration::from_secs(600);
 
+/// How long a runner that never reports `Started` may boot before its idle clock starts.
+const IDLE_BOOT_GRACE: Duration = Duration::from_secs(600);
+
 /// What to do with a job-bound runner past the idle timeout, from its job's status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdleAction {
@@ -59,6 +62,23 @@ fn idle_action(status: &anyhow::Result<Option<String>>) -> IdleAction {
     }
 }
 
+/// How long a job-bound runner has been idle: since it first reported `Started`, or,
+/// if it never has, since it was created less [`IDLE_BOOT_GRACE`], so a slow clone or
+/// boot isn't counted as idling but a VM stuck booting still goes.
+fn idle_for(
+    active_since: Option<std::time::Instant>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Duration {
+    match active_since {
+        Some(since) => since.elapsed(),
+        None => (now - created_at)
+            .to_std()
+            .unwrap_or_default()
+            .saturating_sub(IDLE_BOOT_GRACE),
+    }
+}
+
 /// The delay before a job gets another runner after an idle teardown: the idle
 /// timeout the first time, doubling each time after, at most [`MAX_IDLE_BACKOFF`].
 fn next_idle_backoff(previous: Option<Duration>, timeout: Duration) -> Duration {
@@ -73,6 +93,8 @@ fn next_idle_backoff(previous: Option<Duration>, timeout: Duration) -> Duration 
 /// means one more runner for a job that's being held back.
 #[derive(Default)]
 struct IdleRunners {
+    /// Runners that reported `Started`, and when they first did: their idle clock
+    active_since: HashMap<String, std::time::Instant>,
     /// Runners whose job was seen running: not idle, not checked again
     started: HashSet<String>,
     /// Runners being destroyed for idling, and when the destroy was sent. Their
@@ -584,6 +606,10 @@ impl FleetManager {
     /// are idle. The job stays pending and gets a new runner after a growing delay.
     /// GitHub JIT runners can take any queued job with matching labels, so "its job
     /// is still queued" doesn't mean they're idle; they're left alone.
+    ///
+    /// The idle clock starts when the runner reports `Started` (see [`idle_for`]), and
+    /// a runner without a repository (org, user and instance scopes) has its job
+    /// looked up in its scope's job list.
     async fn check_idle_runners(&self) {
         let Some(timeout) = self.config.provisioning.idle_runner_timeout() else {
             return;
@@ -601,6 +627,7 @@ impl FleetManager {
         {
             let names: HashSet<&str> = runners.iter().map(|(n, _)| n.as_str()).collect();
             let mut idle = self.idle.lock().unwrap();
+            idle.active_since.retain(|n, _| names.contains(n.as_str()));
             idle.started.retain(|n| names.contains(n.as_str()));
             idle.tearing_down.retain(|n, _| names.contains(n.as_str()));
             idle.torn_down
@@ -617,13 +644,15 @@ impl FleetManager {
             if forge.runner_kind() != RunnerKind::Forgejo {
                 continue;
             }
-            let age = (now - info.created_at).to_std().unwrap_or_default();
-            if age < timeout {
-                continue;
-            }
-            {
+            let idle_secs = {
                 let idle = self.idle.lock().unwrap();
-                if idle.started.contains(&runner_name)
+                let idle_time = idle_for(
+                    idle.active_since.get(&runner_name).copied(),
+                    info.created_at,
+                    now,
+                );
+                if idle_time < timeout
+                    || idle.started.contains(&runner_name)
                     || idle
                         .tearing_down
                         .get(&runner_name)
@@ -631,12 +660,18 @@ impl FleetManager {
                 {
                     continue;
                 }
-            }
-            let Some(repo) = info.repository.as_deref() else {
-                continue;
+                idle_time.as_secs()
             };
 
-            let status = forge.get_job_status(repo, job_id.id()).await;
+            // org, user and instance runners may have no repository recorded
+            let status = match info.repository.as_deref() {
+                Some(repo) => forge.get_job_status(repo, job_id.id()).await,
+                None => {
+                    forge
+                        .scope_job_status(&info.runner_scope, job_id.id())
+                        .await
+                }
+            };
             match idle_action(&status) {
                 IdleAction::Started => {
                     debug!(runner_name = %runner_name, job_id = %job_id, "Runner's job is running");
@@ -675,7 +710,7 @@ impl FleetManager {
                         agent_id = %info.agent_id,
                         runner_name = %runner_name,
                         job_id = %job_id,
-                        idle_secs = age.as_secs(),
+                        idle_secs,
                         retry_in_secs = delay.as_secs(),
                         "Runner's job is {job_state} after the idle timeout - destroying its VM"
                     );
@@ -1743,6 +1778,13 @@ impl FleetManager {
                     "Runner started"
                 );
                 self.metrics.runner_started(&runner_name).await;
+                // the idle clock starts here, not at creation
+                self.idle
+                    .lock()
+                    .unwrap()
+                    .active_since
+                    .entry(runner_name.clone())
+                    .or_insert_with(std::time::Instant::now);
             }
             RunnerEventType::Completed | RunnerEventType::Failed | RunnerEventType::Destroyed => {
                 let runner_info = self.runner_state.get_runner(&runner_name).await;
@@ -1750,6 +1792,7 @@ impl FleetManager {
                 // We destroyed this one for idling: not a failure, and its job keeps its backoff
                 let (idled, late) = {
                     let mut idle = self.idle.lock().unwrap();
+                    idle.active_since.remove(&runner_name);
                     idle.started.remove(&runner_name);
                     let idled = idle.tearing_down.remove(&runner_name).is_some();
                     if idled {
@@ -2761,6 +2804,9 @@ fn dropped_pending_jobs(
         .filter(|(job_id, _)| scan.forges.contains(job_id.forge()) && !scan.seen.contains(job_id))
         .collect()
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod idle_tests;
 
 #[cfg(test)]
 mod tests {

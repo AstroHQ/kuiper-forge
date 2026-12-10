@@ -195,6 +195,16 @@ pub trait Forge: Send + Sync {
     /// Returns the job status in GitHub's terms ("queued", "in_progress",
     /// "completed", etc.) or None if the job is not found.
     async fn get_job_status(&self, repo: &str, job_id: &str) -> Result<Option<String>>;
+
+    /// [`Self::get_job_status`] for a job known only by its runner scope, e.g. an
+    /// org, user or instance runner whose repository isn't recorded. Forges that
+    /// can't look a job up this way return an error, which callers treat as "can't tell".
+    async fn scope_job_status(&self, scope: &RunnerScope, job_id: &str) -> Result<Option<String>> {
+        let _ = (scope, job_id);
+        Err(anyhow!(
+            "job lookup by runner scope isn't supported by this forge"
+        ))
+    }
 }
 
 /// The forges a coordinator serves, by configured name.
