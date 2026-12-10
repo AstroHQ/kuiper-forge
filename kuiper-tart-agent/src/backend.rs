@@ -395,6 +395,8 @@ impl TartBackend {
         let log_file = self
             .log_dir
             .join(format!("runner-{}-{timestamp}.log", vm.name));
+        // keep log pruning off this file while the job writes to it
+        let _active_log = crate::log_prune::ActiveLog::register(&log_file);
         info!(
             "[{}] Starting runner ({:?}) and waiting for completion",
             vm.name, vm.os
