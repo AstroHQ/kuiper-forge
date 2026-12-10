@@ -4,9 +4,9 @@ defmodule KuiperCoordinator.RustImport.History do
   history behind the metrics page (`runner_runs`, `job_runs`).
 
   Rows are read in chunks and matched by key (log line: agent, ts, seq; failure: id; run: runner
-  name; job: job key). A row Phoenix already has is left as it is, so a rerun only adds what is
-  new on the Rust side. Rows past Phoenix's own retention aren't copied, since the janitor would
-  delete them within the hour.
+  name; job: job key). A row Phoenix already has is left as it is, so a rerun only adds what
+  Phoenix doesn't hold. Rows past Phoenix's own retention aren't copied, since the janitor would
+  delete them within the hour. Logs and failures then go through the per-agent caps, oldest first.
 
   A dry run does the same reads and counts, and writes nothing.
   """
@@ -21,7 +21,7 @@ defmodule KuiperCoordinator.RustImport.History do
 
   @chunk 500
 
-  # Phoenix's `:string` columns are varchar(255), Rust's are TEXT; one long job name would fail the import
+  # Phoenix's `:string` columns are varchar, Rust's are TEXT; one long job name would fail the import
   @max_string 255
 
   @type tally :: %{
@@ -52,40 +52,65 @@ defmodule KuiperCoordinator.RustImport.History do
     days = Agents.log_retention_days()
     cutoff = now - days * 86_400_000_000
 
-    # Phoenix caps an agent's lines by row id, oldest id first. a rerun must not bring back lines
-    # older than the ones Phoenix holds: they'd get the newest ids and push the real newest out
-    newest =
-      Repo.all(from(l in LogLine, group_by: l.agent_id, select: {l.agent_id, max(l.ts)}))
-      |> Map.new()
-
-    tally =
+    # the agent is in the order so the copies of a line Rust stored twice sit next to each other
+    {tally, new} =
       copy_rows(
         source,
-        "SELECT agent_id, ts, seq, level, target, message FROM agent_logs WHERE ts >= #{cutoff} ORDER BY ts, seq",
+        "SELECT agent_id, ts, seq, level, target, message FROM agent_logs WHERE ts >= #{cutoff} ORDER BY ts, seq, agent_id",
         dry_run,
         LogLine,
         row: fn r ->
-          if r["ts"] < Map.get(newest, r["agent_id"], cutoff) do
-            :have
-          else
-            %{
-              agent_id: r["agent_id"],
-              ts: r["ts"],
-              seq: r["seq"],
-              level: r["level"],
-              target: text(r["target"]),
-              message: text(r["message"]),
-              # retention goes by this. Rust has no insert time, so the agent's clock stands in
-              inserted_at: DateTime.from_unix!(min(r["ts"], now), :microsecond)
-            }
-          end
+          %{
+            agent_id: r["agent_id"],
+            ts: r["ts"],
+            seq: r["seq"],
+            level: r["level"],
+            target: text(r["target"]),
+            message: text(r["message"]),
+            # retention goes by this. Rust has no insert time, so the agent's clock stands in
+            inserted_at: DateTime.from_unix!(min(r["ts"], now), :microsecond)
+          }
         end,
         key: &{&1.agent_id, &1.ts, &1.seq},
         existing: &existing_logs/1
       )
 
+    trimmed = over_cap(new, LogLine, Agents.max_log_lines(), dry_run, &cap_logs_by_time/1)
     old = count(source, "SELECT count(*) AS n FROM agent_logs WHERE ts < #{cutoff}")
-    note(%{tally | kind: :agent_logs}, old > 0, "#{old} older than #{days} days not copied")
+
+    %{tally | kind: :agent_logs}
+    |> note(old > 0, "#{old} older than #{days} days not copied")
+    |> note(trimmed > 0, "#{trimmed} over the per-agent line cap trimmed, oldest first")
+  end
+
+  # Phoenix's own cap goes by row id, and imported lines get the newest ids: it would drop the lines Phoenix
+  # stored itself and keep older imported ones. so the import trims by the agent's clock, like Rust's cap
+  defp cap_logs_by_time(agent_id) do
+    first_over =
+      Repo.one(
+        from(l in LogLine,
+          where: l.agent_id == ^agent_id,
+          order_by: [desc: l.ts, desc: l.seq],
+          offset: ^Agents.max_log_lines(),
+          limit: 1,
+          select: {l.ts, l.seq}
+        )
+      )
+
+    case first_over do
+      nil ->
+        0
+
+      {ts, seq} ->
+        {n, _} =
+          Repo.delete_all(
+            from(l in LogLine,
+              where: l.agent_id == ^agent_id and (l.ts < ^ts or (l.ts == ^ts and l.seq <= ^seq))
+            )
+          )
+
+        n
+    end
   end
 
   defp existing_logs(keys) do
@@ -103,7 +128,7 @@ defmodule KuiperCoordinator.RustImport.History do
   end
 
   defp failures(source, dry_run) do
-    tally =
+    {tally, new} =
       copy_rows(
         source,
         "SELECT id, agent_id, occurred_at, kind, runner_name, job_id, message FROM agent_failures ORDER BY occurred_at",
@@ -117,8 +142,8 @@ defmodule KuiperCoordinator.RustImport.History do
                 agent_id: r["agent_id"],
                 occurred_at: time(r["occurred_at"]),
                 kind: r["kind"],
-                runner_name: r["runner_name"],
-                job_key: r["job_id"],
+                runner_name: short(r["runner_name"]),
+                job_key: short(r["job_id"]),
                 message: text(r["message"])
               }
 
@@ -132,12 +157,7 @@ defmodule KuiperCoordinator.RustImport.History do
 
     # Phoenix may hold failures of its own for these agents
     trimmed =
-      if dry_run or tally.new == 0 do
-        0
-      else
-        Repo.all(from(f in Failure, distinct: true, select: f.agent_id))
-        |> Enum.reduce(0, &(AgentFailures.prune(&1) + &2))
-      end
+      over_cap(new, Failure, AgentFailures.max_per_agent(), dry_run, &AgentFailures.prune/1)
 
     %{tally | kind: :agent_failures}
     |> note(tally.skipped > 0, "#{tally.skipped} with an id Phoenix can't read")
@@ -147,7 +167,7 @@ defmodule KuiperCoordinator.RustImport.History do
   defp runner_runs(source, dry_run) do
     cutoff = run_cutoff()
 
-    tally =
+    {tally, _} =
       copy_rows(
         source,
         "SELECT * FROM runner_runs WHERE requested_at >= #{cutoff} ORDER BY requested_at",
@@ -157,15 +177,15 @@ defmodule KuiperCoordinator.RustImport.History do
           %{
             runner_name: r["runner_name"],
             agent_id: r["agent_id"],
-            hostname: r["hostname"],
+            hostname: short(r["hostname"]),
             agent_type: r["agent_type"],
             forge: r["forge"],
             job_key: r["job_id"],
             repository: short(r["repository"]),
             workflow_name: short(r["workflow_name"]),
             job_name: short(r["job_name"]),
-            pool: r["pool"],
-            labels: labels(r["labels"]),
+            pool: short(r["pool"]),
+            labels: r["labels"] |> labels() |> Enum.map(&short/1),
             requested_at: r["requested_at"],
             acked_at: r["acked_at"],
             started_at: r["started_at"],
@@ -192,7 +212,7 @@ defmodule KuiperCoordinator.RustImport.History do
   defp job_runs(source, dry_run) do
     cutoff = run_cutoff()
 
-    tally =
+    {tally, _} =
       copy_rows(
         source,
         "SELECT * FROM job_runs WHERE seen_at >= #{cutoff} ORDER BY seen_at",
@@ -205,14 +225,14 @@ defmodule KuiperCoordinator.RustImport.History do
             repository: short(r["repository"]),
             workflow_name: short(r["workflow_name"]),
             job_name: short(r["job_name"]),
-            labels: labels(r["labels"]),
+            labels: r["labels"] |> labels() |> Enum.map(&short/1),
             queued_at: r["queued_at"],
             seen_at: r["seen_at"],
             first_runner_at: r["first_runner_at"],
             started_at: r["started_at"],
             completed_at: r["completed_at"],
             conclusion: r["conclusion"],
-            runner_name: r["runner_name"],
+            runner_name: short(r["runner_name"]),
             attempts: r["attempts"],
             outcome: r["outcome"]
           }
@@ -238,30 +258,61 @@ defmodule KuiperCoordinator.RustImport.History do
         "#{old} older than the #{RunHistory.retention_days()} day retention not copied"
       )
 
-  # `row` turns a Rust row into the Phoenix row, `:have` (Phoenix is past it) or `:skip` (unreadable)
+  # `row` turns a Rust row into the Phoenix row, or `:skip` when Phoenix can't read it.
+  # returns the tally and how many new rows each agent got
   defp copy_rows(source, sql, dry_run, schema, opts) do
     row = Keyword.fetch!(opts, :row)
     key = Keyword.fetch!(opts, :key)
     existing = Keyword.fetch!(opts, :existing)
-    start = %{kind: nil, new: 0, unchanged: 0, skipped: 0, notes: []}
+    tally = %{kind: nil, new: 0, unchanged: 0, skipped: 0, notes: []}
 
-    Source.reduce_chunks(source, sql, @chunk, start, fn chunk, acc ->
-      rows = Enum.map(chunk, row)
-      wanted = rows |> Enum.filter(&is_map/1) |> Enum.uniq_by(key)
-      have = wanted |> Enum.map(key) |> existing.() |> MapSet.new()
-      fresh = Enum.reject(wanted, &MapSet.member?(have, key.(&1)))
+    {tally, new, _last} =
+      Source.reduce_chunks(source, sql, @chunk, {tally, %{}, nil}, fn chunk, {acc, new, last} ->
+        rows = Enum.map(chunk, row)
+        seen = rows |> Enum.filter(&is_map/1) |> Enum.uniq_by(key)
 
-      if not dry_run and fresh != [], do: Repo.insert_all(schema, fresh, on_conflict: :nothing)
+        # a dry run writes nothing, so a second copy of the previous chunk's last row isn't in Phoenix yet
+        wanted = Enum.reject(seen, &(key.(&1) == last))
+        have = wanted |> Enum.map(key) |> existing.() |> MapSet.new()
+        fresh = Enum.reject(wanted, &MapSet.member?(have, key.(&1)))
 
-      skipped = Enum.count(rows, &(&1 == :skip))
+        if not dry_run and fresh != [], do: Repo.insert_all(schema, fresh, on_conflict: :nothing)
 
-      %{
-        acc
-        | new: acc.new + length(fresh),
-          skipped: acc.skipped + skipped,
-          unchanged: acc.unchanged + length(rows) - skipped - length(fresh)
-      }
-    end)
+        skipped = Enum.count(rows, &(&1 == :skip))
+
+        acc = %{
+          acc
+          | new: acc.new + length(fresh),
+            skipped: acc.skipped + skipped,
+            unchanged: acc.unchanged + length(rows) - skipped - length(fresh)
+        }
+
+        last = if seen == [], do: last, else: seen |> List.last() |> key.()
+        by_agent = Enum.frequencies_by(fresh, &Map.get(&1, :agent_id))
+        {acc, Map.merge(new, by_agent, fn _, a, b -> a + b end), last}
+      end)
+
+    {tally, new}
+  end
+
+  # how many rows the per-agent cap takes from the agents that got new rows. `prune` trims one agent;
+  # a dry run works the same number out from the counts
+  defp over_cap(new, _schema, _cap, false, prune),
+    do: new |> Map.keys() |> Enum.reduce(0, &(prune.(&1) + &2))
+
+  defp over_cap(new, schema, cap, true, _prune) do
+    ids = Map.keys(new)
+
+    have =
+      from(x in schema,
+        where: x.agent_id in ^ids,
+        group_by: x.agent_id,
+        select: {x.agent_id, count()}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    Enum.reduce(new, 0, fn {id, n}, acc -> acc + max(Map.get(have, id, 0) + n - cap, 0) end)
   end
 
   defp count(source, sql), do: source |> Source.all(sql) |> hd() |> Map.fetch!("n")
@@ -270,5 +321,13 @@ defmodule KuiperCoordinator.RustImport.History do
   defp note(tally, false, _text), do: tally
 
   defp short(nil), do: nil
-  defp short(s), do: s |> text() |> String.slice(0, @max_string)
+
+  # varchar counts code points, not graphemes
+  defp short(s) do
+    s = text(s)
+
+    if byte_size(s) <= @max_string,
+      do: s,
+      else: s |> String.codepoints() |> Enum.take(@max_string) |> Enum.join()
+  end
 end

@@ -385,7 +385,9 @@ defmodule KuiperCoordinator.RustImport do
     case Repo.get(Schedule, id) do
       nil ->
         cond do
-          not MapSet.member?(agents, id) ->
+          # Phoenix can hold an agent the Rust database has since purged
+          not (MapSet.member?(agents, id) or
+                   Repo.exists?(from(a in Agent, where: a.agent_id == ^id))) ->
             item(:image_schedules, id, :skipped, "its agent isn't in Phoenix")
 
           not cs.valid? ->

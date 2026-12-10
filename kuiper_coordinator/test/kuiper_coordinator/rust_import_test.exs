@@ -236,9 +236,7 @@ defmodule KuiperCoordinator.RustImportTest do
   test "a rerun copies only the history that is new on the Rust side", %{db: db, url: url} do
     {:ok, _} = RustImport.run(from: url)
 
-    # Phoenix runs for a while: it trims an imported line and stores one of its own
-    [oldest | _] = Repo.all(from(l in LogLine, order_by: l.ts))
-    Repo.delete!(oldest)
+    # Phoenix runs for a while and stores a line of its own
     now = System.os_time(:microsecond)
     :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
     Repo.update_all(ImageUpdates.Schedule, set: [interval_hours: 48])
@@ -251,9 +249,7 @@ defmodule KuiperCoordinator.RustImportTest do
     assert out =~ "runner runs: 1 unchanged"
     assert out =~ "job runs: 1 unchanged"
     assert out =~ ~r/image schedules: 1 skipped, 1 conflict/
-    # the trimmed line would get the newest row id, and the cap goes by row id
-    refute Repo.get(LogLine, oldest.id)
-    assert Repo.aggregate(LogLine, :count) == 2
+    assert Repo.aggregate(LogLine, :count) == 3
     assert ImageUpdates.get_schedule("agent-live").interval_hours == 48
 
     # an agent that stayed on Rust kept logging there, and a job finished
@@ -279,16 +275,120 @@ defmodule KuiperCoordinator.RustImportTest do
              Agents.recent_logs("agent-live", 5, nil, 1)
   end
 
-  test "imported failures share the per-agent cap with Phoenix's own", %{url: url} do
-    for _ <- 1..100,
-        do: KuiperCoordinator.AgentFailures.record("agent-live", :runner_lost, nil, nil, "lost")
+  test "the first history import brings an agent's Rust logs in beside Phoenix's own", %{url: url} do
+    # agents moved to Phoenix before the history was imported
+    now = System.os_time(:microsecond)
+    :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
 
     assert {:ok, report} = RustImport.run(from: url)
     out = report |> RustImport.format_report() |> IO.iodata_to_binary()
 
-    assert out =~ "1 over the per-agent cap trimmed, oldest first"
+    assert out =~ "agent log lines: 2 new, 1 unchanged"
+
+    assert ["from phoenix", "boot failed", "vm started"] =
+             Agents.recent_logs("agent-live", 5, nil, 10) |> Enum.map(& &1.message)
+  end
+
+  test "imported log lines share the per-agent cap with Phoenix's own", %{url: url} do
+    Application.put_env(:kuiper_coordinator, :agent_log_max_lines, 2)
+    on_exit(fn -> Application.delete_env(:kuiper_coordinator, :agent_log_max_lines) end)
+
+    now = System.os_time(:microsecond)
+    :ok = Agents.insert_log_batch("agent-live", [log_record(now, 9, "from phoenix")], 0)
+
+    line =
+      "agent log lines: 2 new, 1 unchanged (1 older than 7 days not copied; 1 over the per-agent line cap trimmed, oldest first)"
+
+    # the dry run says what the import then does
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ line
+
+    assert {:ok, report} = RustImport.run(from: url)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ line
+
+    # the oldest line by the agent's clock went, not the one Phoenix stored first
+    assert ["from phoenix", "boot failed"] =
+             Agents.recent_logs("agent-live", 5, nil, 10) |> Enum.map(& &1.message)
+  end
+
+  test "a dry run counts a line Rust stored twice once, wherever the copies sit", %{
+    db: db,
+    url: url
+  } do
+    # the copy reads in chunks: these put the fixture's two copies either side of the first chunk's end
+    base = System.os_time(:microsecond) - 3_600_000_000
+
+    sqlite!(db, """
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 498)
+    INSERT INTO agent_logs (agent_id, ts, seq, level, target, message)
+    SELECT 'agent-live', #{base} + x, 0, 3, 't', 'filler' FROM n
+    """)
+
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~
+             "agent log lines: 500 new, 1 unchanged"
+
+    assert {:ok, report} = RustImport.run(from: url)
+
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~
+             "agent log lines: 500 new, 1 unchanged"
+
+    assert Repo.aggregate(LogLine, :count) == 500
+  end
+
+  test "imported failures share the per-agent cap with Phoenix's own", %{url: url} do
+    for _ <- 1..100,
+        do: KuiperCoordinator.AgentFailures.record("agent-live", :runner_lost, nil, nil, "lost")
+
+    note = "1 over the per-agent cap trimmed, oldest first"
+
+    # the dry run says what the import then does
+    assert {:ok, report} = RustImport.run(from: url, dry_run: true)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ note
+
+    assert {:ok, report} = RustImport.run(from: url)
+    assert report |> RustImport.format_report() |> IO.iodata_to_binary() =~ note
+
     assert Repo.aggregate(Failure, :count) == 100
     refute Repo.get(Failure, "b3b0c9f2-5c1e-4a7d-8f0a-1c2d3e4f5a6b")
+  end
+
+  test "run history text longer than Phoenix's columns is cut, not refused", %{db: db, url: url} do
+    now_ms = System.os_time(:millisecond)
+
+    # an accented letter as two code points: one grapheme each, so a grapheme count would let double through
+    name = String.duplicate("e\u0301", 300)
+    pool = String.duplicate("label,", 60)
+
+    sqlite!(db, """
+    INSERT INTO runner_runs (runner_name, agent_id, hostname, agent_type, job_name, pool, labels, requested_at)
+    VALUES ('mac-mini-1-long0000', 'agent-live', 'mac-mini-1', 'tart', '#{name}', '#{pool}', '[]', #{now_ms})
+    """)
+
+    assert {:ok, _} = RustImport.run(from: url)
+
+    run = Repo.get!(RunnerRun, "mac-mini-1-long0000")
+    assert length(String.codepoints(run.job_name)) == 255
+    assert String.length(run.pool) == 255
+  end
+
+  test "a schedule comes over for an agent only Phoenix still has", %{url: url} do
+    Repo.insert!(%Agent{
+      agent_id: "agent-gone",
+      hostname: "mac-mini-9",
+      agent_type: "tart",
+      labels: [],
+      max_vms: 1,
+      serial_number: "aa11",
+      expires_at: ~U[2027-11-01 00:00:00.000000Z]
+    })
+
+    assert {:ok, report} = RustImport.run(from: url)
+    out = report |> RustImport.format_report() |> IO.iodata_to_binary()
+
+    assert out =~ "image schedules: 2 new"
+    assert ImageUpdates.get_schedule("agent-gone").interval_hours == 24
   end
 
   test "the report names runners and pending jobs the Rust database still holds", %{

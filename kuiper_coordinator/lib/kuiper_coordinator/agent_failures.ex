@@ -18,6 +18,9 @@ defmodule KuiperCoordinator.AgentFailures do
     {:command_failed, "Command failed"}
   ]
 
+  @doc "Failures kept per agent."
+  def max_per_agent, do: @max_per_agent
+
   @doc "Known kinds, in display order, as `{string, label}`."
   def kinds, do: Enum.map(@kinds, fn {k, l} -> {Atom.to_string(k), l} end)
 
