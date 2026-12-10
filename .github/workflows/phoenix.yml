@@ -8,12 +8,14 @@ on:
       - "kuiper-agent-proto/**"
       - "kuiper-agent-lib/**"
       - ".github/workflows/phoenix.yml"
+      - ".github/actions/install-protoc/**"
   pull_request:
     paths:
       - "kuiper_coordinator/**"
       - "kuiper-agent-proto/**"
       - "kuiper-agent-lib/**"
       - ".github/workflows/phoenix.yml"
+      - ".github/actions/install-protoc/**"
 
 permissions:
   contents: read
