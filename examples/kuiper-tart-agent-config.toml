@@ -185,6 +185,18 @@ max_vm_age_hours = 2
 cleanup_interval_mins = 15
 
 # =============================================================================
+# Logging
+# =============================================================================
+[logging]
+# Days to keep the agent's daily logs and the per-job runner logs (default: 14)
+retention_days = 14
+# Keep at most this many runner logs (runner-*.log, one per job), newest first (default: 200, 0 = no limit).
+# launchd-stdout.log and launchd-stderr.log are emptied once they pass 50 MiB
+max_runner_logs = 200
+# Upload the agent's own log lines to the coordinator (runner logs are never sent)
+upload = true
+
+# =============================================================================
 # Reconnection Configuration
 # =============================================================================
 [reconnect]

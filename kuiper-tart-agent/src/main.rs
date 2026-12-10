@@ -26,6 +26,7 @@ mod error;
 mod host_checks;
 mod images;
 mod install;
+mod log_prune;
 mod registry;
 mod setup;
 mod ssh;
@@ -269,14 +270,18 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let log_retention_days = config.logging.retention_days;
+    let log_policy = log_prune::LogPolicy {
+        retention_days: config.logging.retention_days,
+        max_runner_logs: config.logging.max_runner_logs,
+        launchd_max_bytes: log_prune::LAUNCHD_LOG_MAX_BYTES,
+    };
     let cleanup_log_dir = data_dir.join("logs");
     let cleanup_interval = Duration::from_secs(config.cleanup.cleanup_interval_mins as u64 * 60);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(cleanup_interval);
         loop {
             ticker.tick().await;
-            cleanup_old_logs(&cleanup_log_dir, log_retention_days);
+            log_prune::cleanup_logs(&cleanup_log_dir, &log_policy);
         }
     });
 
@@ -578,43 +583,4 @@ fn init_logging(data_dir: &Path, retention_days: usize) -> anyhow::Result<LogCap
 
     info!("Logging to: {}", log_dir.display());
     Ok(capture)
-}
-
-/// Remove runner log files older than the configured retention period.
-///
-/// Agent log files (kuiper-tart-agent.*.log) are handled by tracing-appender's
-/// max_log_files. This function cleans up runner-*.log files.
-fn cleanup_old_logs(log_dir: &Path, retention_days: u32) {
-    let cutoff = std::time::SystemTime::now()
-        - std::time::Duration::from_secs(retention_days as u64 * 86400);
-
-    let entries = match std::fs::read_dir(log_dir) {
-        Ok(e) => e,
-        Err(e) => {
-            warn!("Failed to read log directory for cleanup: {e}");
-            return;
-        }
-    };
-
-    let mut removed = 0u32;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("runner-") || !name.ends_with(".log") {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if modified < cutoff {
-                if let Err(e) = std::fs::remove_file(entry.path()) {
-                    warn!("Failed to remove old log {}: {e}", entry.path().display());
-                } else {
-                    removed += 1;
-                }
-            }
-        }
-    }
-    if removed > 0 {
-        info!("Cleaned up {removed} runner log file(s) older than {retention_days} days");
-    }
 }
