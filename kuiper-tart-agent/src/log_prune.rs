@@ -8,8 +8,14 @@
 //!   emptied; launchd opens them with O_APPEND, so it keeps writing from the start. The same lines are in the daily
 //!   agent logs.
 //! - `kuiper-tart-agent.<date>.log`, the agent's own daily logs. tracing-appender's `max_log_files` prunes those.
+//!
+//! A runner log that a job is still writing to is registered with [`ActiveLog`] and never removed, so a quiet job's
+//! log isn't unlinked while newer jobs push it past the limit.
 
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use tracing::{info, warn};
@@ -24,7 +30,8 @@ const LAUNCHD_LOGS: [&str; 2] = ["launchd-stdout.log", "launchd-stderr.log"];
 pub struct LogPolicy {
     /// Runner logs older than this many days are removed
     pub retention_days: u32,
-    /// At most this many runner logs are kept, newest first. 0 means no limit
+    /// At most this many finished runner logs are kept, newest first (logs still being written are never removed).
+    /// 0 means no limit
     pub max_runner_logs: u32,
     /// launchd's stdout/stderr files are emptied once they're bigger than this
     pub launchd_max_bytes: u64,
@@ -36,6 +43,39 @@ pub struct PruneReport {
     pub expired: usize,
     pub over_limit: usize,
     pub truncated: usize,
+}
+
+/// File names of runner logs that a job is still writing to.
+static ACTIVE_LOGS: Mutex<BTreeSet<OsString>> = Mutex::new(BTreeSet::new());
+
+fn active_logs() -> MutexGuard<'static, BTreeSet<OsString>> {
+    ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_active(name: &OsStr) -> bool {
+    active_logs().contains(name)
+}
+
+/// Marks a runner log as in use until dropped; [`prune_logs`] leaves it alone meanwhile. Keyed by file name, which
+/// carries the VM name and start time.
+pub struct ActiveLog(Option<OsString>);
+
+impl ActiveLog {
+    pub fn register(path: &Path) -> Self {
+        let name = path.file_name().map(OsStr::to_os_string);
+        if let Some(name) = &name {
+            active_logs().insert(name.clone());
+        }
+        Self(name)
+    }
+}
+
+impl Drop for ActiveLog {
+    fn drop(&mut self) {
+        if let Some(name) = &self.0 {
+            active_logs().remove(name);
+        }
+    }
 }
 
 fn is_runner_log(name: &str) -> bool {
@@ -56,13 +96,16 @@ pub fn prune_logs(log_dir: &Path, policy: &LogPolicy, now: SystemTime) -> PruneR
     let cutoff = now - Duration::from_secs(policy.retention_days as u64 * 86400);
     let mut kept = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
         }
         if is_runner_log(&name) {
+            if is_active(&file_name) {
+                continue;
+            }
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             if modified < cutoff {
                 if remove(&entry.path()) {
@@ -257,5 +300,24 @@ mod tests {
                 "runner-vm-x.txt"
             ]
         );
+    }
+
+    #[test]
+    fn log_prune_keeps_active_runner_log_over_the_limit() {
+        // A quiet job's log is older than a newer job's, but it's still being written to.
+        let dir = TempDir::new();
+        let now = SystemTime::now();
+        let active = dir.file("runner-busy-x.log", 10, now, Duration::from_secs(600));
+        let guard = ActiveLog::register(&active);
+        dir.file("runner-new-x.log", 10, now, Duration::from_secs(60));
+        let report = prune_logs(&dir.0, &policy(1), now);
+        assert!(active.exists(), "active runner log was deleted");
+        assert_eq!(report.over_limit, 0);
+
+        // once the job is done it's an ordinary log again
+        drop(guard);
+        let report = prune_logs(&dir.0, &policy(1), now);
+        assert_eq!(report.over_limit, 1);
+        assert!(!active.exists());
     }
 }

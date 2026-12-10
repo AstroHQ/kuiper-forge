@@ -256,7 +256,7 @@ pub struct LoggingConfig {
     #[serde(default = "default_log_retention_days")]
     pub retention_days: u32,
     /// Keep at most this many runner logs (one per job), newest first, so a busy host doesn't pile up thousands
-    /// within the retention period. 0 means no limit
+    /// within the retention period. Logs of jobs still running are never removed. 0 means no limit
     #[serde(default = "default_max_runner_logs")]
     pub max_runner_logs: u32,
     /// Upload this agent's own log lines to the coordinator (shown in its admin UI). Runner logs are never sent
