@@ -48,6 +48,12 @@ struct Harness {
 /// A fleet manager with the minimum idle timeout (120 s), one Forgejo forge scoped to
 /// the `lodge` org and one connected agent that accepts every DestroyRunner.
 async fn harness() -> Harness {
+    harness_with_timeout(120).await
+}
+
+/// [`harness`] with `idle_runner_timeout_secs` set to `idle_timeout_secs` (0 turns the
+/// idle check off).
+async fn harness_with_timeout(idle_timeout_secs: u64) -> Harness {
     let temp = TempDir::new().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
     let url = serve_forgejo(lookups.clone()).await;
@@ -71,7 +77,7 @@ scopes = ["lodge"]
 
 [provisioning]
 mode = "polling"
-idle_runner_timeout_secs = 120
+idle_runner_timeout_secs = {idle_timeout_secs}
 "#
         ),
     )
@@ -261,6 +267,19 @@ async fn runner_without_repository_is_checked_in_its_scope() {
     h.fleet.check_idle_runners().await;
     assert_eq!(h.destroyed().len(), 2);
     assert_eq!(h.lookups(), lookups);
+}
+
+#[tokio::test]
+async fn started_runner_isnt_remembered_when_idle_check_is_off() {
+    // Only the idle check prunes its bookkeeping, so with it off a Started must not
+    // record the runner: its name would stay for the coordinator's lifetime
+    let h = harness_with_timeout(0).await;
+    h.runner("pool-1", lodge(), Some("lodge/app"), "h-wait", 1)
+        .await;
+    h.started("pool-1").await;
+    h.fleet.runner_state.remove_runner("pool-1").await;
+    h.fleet.check_idle_runners().await;
+    assert!(h.fleet.idle.lock().unwrap().active_since.is_empty());
 }
 
 #[test]

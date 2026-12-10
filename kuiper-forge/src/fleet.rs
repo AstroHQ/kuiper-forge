@@ -598,6 +598,19 @@ impl FleetManager {
         }
     }
 
+    /// The idle timeout, or `None` when the idle check doesn't run: it's turned off,
+    /// or the mode is fixed capacity, whose loop never calls
+    /// [`Self::check_idle_runners`]. Only that check prunes the idle bookkeeping, so
+    /// nothing is recorded there when it doesn't run.
+    fn idle_check_timeout(&self) -> Option<Duration> {
+        match self.config.provisioning.mode {
+            ProvisioningMode::FixedCapacity => None,
+            ProvisioningMode::Webhook | ProvisioningMode::Polling => {
+                self.config.provisioning.idle_runner_timeout()
+            }
+        }
+    }
+
     /// Destroy job-bound runners whose job hasn't started within the idle timeout.
     ///
     /// Only runners bound to one job (Forgejo one-job runners) are checked: such a
@@ -611,7 +624,7 @@ impl FleetManager {
     /// a runner without a repository (org, user and instance scopes) has its job
     /// looked up in its scope's job list.
     async fn check_idle_runners(&self) {
-        let Some(timeout) = self.config.provisioning.idle_runner_timeout() else {
+        let Some(timeout) = self.idle_check_timeout() else {
             return;
         };
         let runners = match self.runner_state.get_all_runners().await {
@@ -1778,13 +1791,16 @@ impl FleetManager {
                     "Runner started"
                 );
                 self.metrics.runner_started(&runner_name).await;
-                // the idle clock starts here, not at creation
-                self.idle
-                    .lock()
-                    .unwrap()
-                    .active_since
-                    .entry(runner_name.clone())
-                    .or_insert_with(std::time::Instant::now);
+                // the idle clock starts here, not at creation; kept only while the idle
+                // check runs, since only it forgets runners that are gone
+                if self.idle_check_timeout().is_some() {
+                    self.idle
+                        .lock()
+                        .unwrap()
+                        .active_since
+                        .entry(runner_name.clone())
+                        .or_insert_with(std::time::Instant::now);
+                }
             }
             RunnerEventType::Completed | RunnerEventType::Failed | RunnerEventType::Destroyed => {
                 let runner_info = self.runner_state.get_runner(&runner_name).await;
