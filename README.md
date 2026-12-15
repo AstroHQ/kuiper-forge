@@ -165,7 +165,7 @@ One coordinator can serve several forges via `[[forges]]`, including Forgejo 15+
 
 ## Requirements
 
-- Rust 1.94+
+- Rust 1.100+
 - For macOS agents: [Tart](https://github.com/cirruslabs/tart)
 - For Proxmox agents: Proxmox VE 7+ with API token
 
