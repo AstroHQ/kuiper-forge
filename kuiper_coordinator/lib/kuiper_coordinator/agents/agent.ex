@@ -14,6 +14,8 @@ defmodule KuiperCoordinator.Agents.Agent do
     field :revoked_at, :utc_datetime_usec
     field :agent_version, :string
     field :unavailable_at, :utc_datetime_usec
+    field :cpu_model, :string
+    field :arch, :string
 
     timestamps()
   end

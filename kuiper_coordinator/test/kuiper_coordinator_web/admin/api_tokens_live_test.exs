@@ -52,7 +52,7 @@ defmodule KuiperCoordinatorWeb.Admin.ApiTokensLiveTest do
     {:ok, token, record} = ApiTokens.create("old", "alice")
     {:ok, view, _} = live(conn, ~p"/admin/api-tokens")
     html = view |> element("#delete-#{record.id}") |> render_click()
-    assert html =~ "Deleted old"
+    assert html =~ "Revoked old"
     refute has_element?(view, "#token-#{record.id}")
     assert ApiTokens.validate(token) == nil
   end

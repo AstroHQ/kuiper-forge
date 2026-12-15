@@ -43,7 +43,25 @@ defmodule KuiperCoordinatorWeb.Admin.ErrorsLiveTest do
     assert has_element?(view, "#failures", "agent_gone")
     assert has_element?(view, "#count-agent_mac", "mac.local")
     assert has_element?(view, "#count-totals")
-    assert has_element?(view, ~s|#admin-nav a[href="/admin/errors"]|)
+
+    # Diagnostics in the nav opens this page, its first tab
+    assert has_element?(
+             view,
+             ~s|#admin-nav a[href="/admin/errors"][aria-current="page"]|,
+             "Diagnostics"
+           )
+
+    assert has_element?(
+             view,
+             ~s|#diagnostics-tabs a:first-child[href="/admin/errors"][aria-current="page"]|,
+             "Errors"
+           )
+
+    assert has_element?(
+             view,
+             ~s|#diagnostics-tabs a[href="/admin/logs"]:not([aria-current])|,
+             "Agent logs"
+           )
   end
 
   test "filters by kind and agent; an unknown kind shows everything", %{conn: conn} do

@@ -53,6 +53,15 @@ defmodule KuiperCoordinator.AgentGrpc.RustAgentTest do
     assert agent.max_vms == 2
     assert agent.agent_version == "0.0.0-probe"
     assert [%{message: "hello from the probe", target: "probe"}] = Agents.log_lines(agent_id)
+
+    # the probe's reading of this machine, taken by kuiper-agent-lib and sent in its status
+    assert [sample] = KuiperCoordinator.Repo.all(KuiperCoordinator.HostMetrics.Sample)
+    assert {sample.agent_id, sample.sampled_at} == {agent_id, 1_700_000_000_000}
+    assert sample.cpu_cores > 0
+    assert sample.cpu_usage >= 0.0 and sample.cpu_usage <= 1.0
+    assert sample.memory_total > 0 and sample.memory_used <= sample.memory_total
+    assert sample.storage_total > 0 and sample.storage_used <= sample.storage_total
+    assert agent.arch in ~w(arm64 x86_64)
   end
 
   @runtime Path.expand("../../../config/runtime.exs", __DIR__)

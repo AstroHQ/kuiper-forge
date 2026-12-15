@@ -130,6 +130,44 @@ defmodule KuiperCoordinator.AgentGrpc.AgentStreamTest do
     assert Agents.get_agent(resp.agent_id).revoked_at
   end
 
+  test "a status's host sample is stored once and the hardware kept on the agent", ctx do
+    {:ok, ch, agent_id} = connected!(ctx)
+    Phoenix.PubSub.subscribe(KuiperCoordinator.PubSub, AgentRegistry.topic())
+
+    host = %Cirunner.Agent.HostMetrics{
+      sampled_at_ms: 1_700_000_000_000,
+      cpu_cores: 24,
+      cpu_usage: 0.81,
+      memory_used_bytes: 98,
+      memory_total_bytes: 128,
+      cpu_model: "Apple M2 Ultra",
+      arch: "arm64"
+    }
+
+    # the same sample again, as every status between two samples carries it, then an agent
+    # that can't read its host any more
+    {stream, {:ok, _replies}} =
+      open_stream(ch, [status_msg(host: host), status_msg(host: host), status_msg()])
+
+    at = host.sampled_at_ms
+    assert_receive {:agent_status, ^agent_id, %{host: %{sampled_at_ms: ^at}}}, 2_000
+    assert_receive {:agent_status, ^agent_id, %{host: nil}}, 2_000
+
+    assert [sample] = KuiperCoordinator.Repo.all(KuiperCoordinator.HostMetrics.Sample)
+    assert sample.agent_id == agent_id
+    assert sample.sampled_at == host.sampled_at_ms
+    assert_in_delta sample.cpu_usage, 0.81, 0.001
+    assert {sample.cpu_cores, sample.memory_used, sample.memory_total} == {24, 98, 128}
+    assert {sample.storage_used, sample.storage_total} == {nil, nil}
+
+    # no current figures, but what the machine is stays known
+    assert KuiperCoordinator.HostMetrics.current() == %{}
+    agent = Agents.get_agent(agent_id)
+    assert {agent.cpu_model, agent.arch} == {"Apple M2 Ultra", "arm64"}
+
+    GRPC.Stub.end_stream(stream)
+  end
+
   # S8: command round trip keyed by command_id
   test "send_command delivers a CreateRunner and returns the matching Ack", ctx do
     {:ok, ch, agent_id} = connected!(ctx)

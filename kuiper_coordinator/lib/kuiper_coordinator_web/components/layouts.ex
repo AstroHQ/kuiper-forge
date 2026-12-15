@@ -72,52 +72,125 @@ defmodule KuiperCoordinatorWeb.Layouts do
     """
   end
 
-  @doc "The admin UI shell: nav, the signed-in admin and sign out (Rust templates/admin/base)."
+  @doc """
+  The admin UI shell: brand, the six fleet sections, the notifications bell and the account menu.
+  Everything inside takes the `forge` theme; pages outside the admin keep their own.
+  """
   attr :flash, :map, required: true
   attr :current_admin, :map, required: true
   attr :active, :atom, default: nil, doc: "which nav item is current"
+  attr :failures_24h, :integer, default: 0, doc: "above 0 puts a dot on the bell"
   slot :inner_block, required: true
 
   def admin(assigns) do
     ~H"""
-    <header class="navbar bg-base-200 px-4 sm:px-6 lg:px-8 gap-4">
-      <div class="flex-1 flex items-center gap-6">
-        <.link navigate={~p"/admin/dashboard"} class="font-semibold">Kuiper Forge</.link>
-        <nav class="flex gap-1" id="admin-nav">
+    <div class="forge min-h-screen" data-theme="forge">
+      <header class="border-b border-[#282b31] bg-base-200">
+        <div class="workspace flex flex-wrap items-center gap-x-[clamp(18px,4vw,78px)] max-lg:pt-2.5">
           <.link
-            :for={{key, label, path} <- admin_nav()}
-            navigate={path}
-            class={["btn btn-ghost btn-sm", @active == key && "btn-active"]}
+            navigate={~p"/admin/dashboard"}
+            class="flex shrink-0 items-center gap-2.5 text-xl font-bold tracking-[-.85px] whitespace-nowrap"
+            id="admin-brand"
           >
-            {label}
+            <img src={~p"/images/kuiper/logo.png"} width="44" height="44" alt="" /> Kuiper Forge
           </.link>
-        </nav>
-      </div>
-      <div class="flex-none flex items-center gap-3">
-        <span class="text-sm opacity-70" id="current-admin">{@current_admin.username}</span>
-        <.theme_toggle />
-        <.link href={~p"/admin/logout"} method="delete" class="btn btn-sm">Sign out</.link>
-      </div>
-    </header>
+          <nav
+            class="order-last flex h-11 w-full gap-[clamp(12px,2.2vw,42px)] max-lg:overflow-x-auto max-lg:[scrollbar-width:none] lg:order-none lg:h-[68px] lg:w-auto"
+            id="admin-nav"
+            aria-label="Main"
+            phx-hook=".ShowCurrent"
+          >
+            <.link
+              :for={{key, label, icon, path} <- admin_nav()}
+              navigate={path}
+              aria-current={@active == key && "page"}
+              class="tabline h-full max-sm:text-[13px]"
+            >
+              <.icon name={icon} class="size-[18px] max-xl:hidden" />
+              {label}
+            </.link>
+          </nav>
+          <script :type={Phoenix.LiveView.ColocatedHook} name=".ShowCurrent">
+            // on a phone the nav scrolls sideways, and the current page can start out of view
+            const show = el => el.querySelector("[aria-current]")?.scrollIntoView({block: "nearest", inline: "nearest"})
+            export default {
+              mounted() { show(this.el) },
+              updated() { show(this.el) },
+            }
+          </script>
+          <div class="ml-auto flex items-center gap-[18px] max-sm:gap-2.5">
+            <.live_component
+              module={KuiperCoordinatorWeb.Notifications}
+              id="notifications-bell"
+              count={@failures_24h}
+            />
+            <span class="h-[22px] w-px bg-base-300 max-sm:hidden" aria-hidden="true"></span>
+            <details
+              class="dropdown dropdown-end"
+              id="account-menu"
+              phx-mounted={JS.ignore_attributes(["open"])}
+              phx-click-away={JS.remove_attribute("open")}
+            >
+              <summary
+                class="flex cursor-pointer list-none items-center gap-2 text-secondary hover:text-white [&::-webkit-details-marker]:hidden"
+                aria-label="Account menu"
+              >
+                <span class="grid size-[33px] place-items-center rounded-full bg-[#f4c6a9] text-[13px] font-bold text-[#392218] max-sm:size-[29px]">
+                  {@current_admin.username |> String.slice(0, 2) |> String.upcase()}
+                </span>
+                <.icon name="hero-chevron-down-micro" class="size-4 max-lg:hidden" />
+              </summary>
+              <ul class="menu dropdown-content z-20 mt-2 w-52 rounded-[10px] border border-[#3d424b] bg-[#22262e] p-[5px] shadow-[0_12px_34px_#0007]">
+                <li class="menu-title px-2.5 py-2 text-xs font-normal text-secondary">
+                  Signed in as
+                  <strong class="block truncate text-sm text-base-content" id="current-admin">
+                    {@current_admin.username}
+                  </strong>
+                </li>
+                <li :for={{key, label, icon, path} <- account_nav()}>
+                  <.link navigate={path} class={@active == key && "menu-active"}>
+                    <.icon name={icon} class="size-4" /> {label}
+                  </.link>
+                </li>
+                <li class="mt-1 border-t border-[#3d424b] pt-1">
+                  <.link href={~p"/admin/logout"} method="delete" id="sign-out">
+                    <.icon name="hero-arrow-left-end-on-rectangle" class="size-4" /> Sign out
+                  </.link>
+                </li>
+              </ul>
+            </details>
+          </div>
+        </div>
+      </header>
 
-    <main class="px-4 py-8 sm:px-6 lg:px-8">
-      <div class="mx-auto max-w-6xl space-y-6">
-        {render_slot(@inner_block)}
-      </div>
-    </main>
+      <main class="workspace pt-[31px] pb-[72px] max-md:pt-[22px]">
+        <div class="grid min-w-0 grid-cols-1 gap-6">
+          {render_slot(@inner_block)}
+        </div>
+      </main>
 
-    <.flash_group flash={@flash} />
+      <.flash_group flash={@flash} />
+    </div>
     """
   end
 
   defp admin_nav do
     [
-      {:dashboard, "Dashboard", ~p"/admin/dashboard"},
-      {:metrics, "Metrics", ~p"/admin/metrics"},
-      {:errors, "Errors", ~p"/admin/errors"},
-      {:forges, "Forges", ~p"/admin/forges"},
-      {:users, "Users", ~p"/admin/users"},
-      {:api_tokens, "API tokens", ~p"/admin/api-tokens"}
+      {:dashboard, "Overview", "hero-squares-2x2", ~p"/admin/dashboard"},
+      {:agents, "Agents", "hero-server-stack", ~p"/admin/agents"},
+      {:jobs, "Jobs", "hero-play-circle", ~p"/admin/jobs"},
+      {:metrics, "Metrics", "hero-chart-bar", ~p"/admin/metrics"},
+      {:images, "VM images", "hero-cube", ~p"/admin/images"},
+      {:diagnostics, "Diagnostics", "hero-wrench-screwdriver", ~p"/admin/errors"}
+    ]
+  end
+
+  # the pages the design has no nav item for
+  defp account_nav do
+    [
+      {:forges, "Forges", "hero-code-bracket-square", ~p"/admin/forges"},
+      {:users, "Users", "hero-users", ~p"/admin/users"},
+      {:api_tokens, "API tokens", "hero-key", ~p"/admin/api-tokens"}
     ]
   end
 

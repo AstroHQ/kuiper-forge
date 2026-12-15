@@ -101,7 +101,9 @@ defmodule KuiperCoordinatorWeb.AdminAuth do
         {:cont,
          Phoenix.Component.assign(socket,
            current_admin: admin,
-           admin_session_id: session[@session_key]
+           admin_session_id: session[@session_key],
+           # the count beside Errors in the nav; pages that refresh reassign it
+           failures_24h: KuiperCoordinator.AgentFailures.count_last_day()
          )}
 
       _ ->

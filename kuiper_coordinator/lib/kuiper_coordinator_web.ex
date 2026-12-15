@@ -86,6 +86,8 @@ defmodule KuiperCoordinatorWeb do
       import Phoenix.HTML
       # Core UI components
       import KuiperCoordinatorWeb.CoreComponents
+      import KuiperCoordinatorWeb.ChartComponents
+      import KuiperCoordinatorWeb.ForgeComponents
 
       # Common modules used in templates
       alias Phoenix.LiveView.JS

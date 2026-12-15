@@ -10,7 +10,7 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLive do
 
   @impl true
   def mount(_params, _session, socket) do
-    {:ok, socket |> assign(page_title: "Users") |> load()}
+    {:ok, socket |> assign(page_title: "Admin users", password_for: nil) |> load()}
   end
 
   defp load(socket) do
@@ -35,10 +35,20 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLive do
     keep = if name == socket.assigns.current_admin.username, do: socket.assigns.admin_session_id
 
     case Admin.set_password(name, p["password"], p["confirm"], keep: keep) do
-      :ok -> {:noreply, socket |> put_flash(:info, "Password set for #{name}") |> load()}
-      {:error, reason} -> {:noreply, put_flash(socket, :error, message(reason))}
+      :ok ->
+        {:noreply,
+         socket
+         |> put_flash(:info, "Password set for #{name}")
+         |> assign(password_for: nil)
+         |> load()}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, message(reason))}
     end
   end
+
+  def handle_event("edit_password", params, socket),
+    do: {:noreply, assign(socket, password_for: params["username"])}
 
   def handle_event("delete", %{"username" => name}, socket) do
     case Admin.delete_user(name, socket.assigns.current_admin.username) do
@@ -59,84 +69,133 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:users}>
-      <.header>Users</.header>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:users}
+    >
+      <.page_header crumb="Admin users">Admin users</.page_header>
 
-      <section class="card bg-base-200">
-        <div class="card-body">
-          <h2 class="card-title">Add an admin</h2>
-          <.form
-            for={@create_form}
-            id="create-user"
-            phx-submit="create"
-            class="flex flex-wrap gap-2 items-end"
-          >
-            <.input field={@create_form[:username]} label="Username" autocomplete="off" />
-            <.input
-              field={@create_form[:password]}
-              type="password"
-              label="Password"
-              autocomplete="new-password"
-            />
-            <.input
-              field={@create_form[:confirm]}
-              type="password"
-              label="Confirm"
-              autocomplete="new-password"
-            />
-            <.button>Create</.button>
-          </.form>
+      <section class="panel overflow-hidden">
+        <.panel_header>Users</.panel_header>
+        <div class="overflow-x-auto">
+          <table class="table" id="users">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr :for={u <- @users} id={"user-#{u.username}"}>
+                <td>
+                  <div class="flex items-center gap-2.5">
+                    <span
+                      class="grid size-[30px] shrink-0 place-items-center rounded-full bg-[#f4c6a9] text-xs font-bold text-[#392218]"
+                      aria-hidden="true"
+                    >
+                      {u.username |> String.first() |> String.upcase()}
+                    </span>
+                    <span class="font-medium">{u.username}</span>
+                    <span :if={u.username == @current_admin.username} class="badge badge-neutral">
+                      you
+                    </span>
+                  </div>
+                </td>
+                <td class="whitespace-nowrap text-secondary">
+                  {Calendar.strftime(u.inserted_at, "%Y-%m-%d %H:%M UTC")}
+                </td>
+                <td>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <form
+                      :if={@password_for == u.username}
+                      id={"password-#{u.username}"}
+                      phx-submit="set_password"
+                      class="flex flex-wrap items-center gap-2"
+                    >
+                      <input type="hidden" name="username" value={u.username} />
+                      <input
+                        type="password"
+                        name="pw[password]"
+                        placeholder="New password"
+                        aria-label={"New password for #{u.username}"}
+                        class="input input-sm w-40"
+                        autocomplete="new-password"
+                      />
+                      <input
+                        type="password"
+                        name="pw[confirm]"
+                        placeholder="Confirm"
+                        aria-label="Confirm the new password"
+                        class="input input-sm w-40"
+                        autocomplete="new-password"
+                      />
+                      <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                      <button type="button" class="btn btn-sm" phx-click="edit_password">
+                        Cancel
+                      </button>
+                    </form>
+                    <button
+                      :if={@password_for != u.username}
+                      id={"set-password-#{u.username}"}
+                      class="btn btn-sm"
+                      phx-click="edit_password"
+                      phx-value-username={u.username}
+                    >
+                      Set password
+                    </button>
+                    <button
+                      :if={u.username != @current_admin.username}
+                      id={"delete-#{u.username}"}
+                      class="btn btn-error btn-sm"
+                      phx-click="delete"
+                      phx-value-username={u.username}
+                      data-confirm={"Delete #{u.username}?"}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 
-      <table class="table" id="users">
-        <thead>
-          <tr>
-            <th>Username</th><th>Created</th><th>New password</th><th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr :for={u <- @users} id={"user-#{u.username}"}>
-            <td>
-              {u.username}
-              <span :if={u.username == @current_admin.username} class="badge badge-ghost badge-sm">you</span>
-            </td>
-            <td>{Calendar.strftime(u.inserted_at, "%Y-%m-%d %H:%M UTC")}</td>
-            <td>
-              <form id={"password-#{u.username}"} phx-submit="set_password" class="flex gap-2">
-                <input type="hidden" name="username" value={u.username} />
-                <input
-                  type="password"
-                  name="pw[password]"
-                  placeholder="Password"
-                  class="input input-sm"
-                  autocomplete="new-password"
-                />
-                <input
-                  type="password"
-                  name="pw[confirm]"
-                  placeholder="Confirm"
-                  class="input input-sm"
-                  autocomplete="new-password"
-                />
-                <button type="submit" class="btn btn-sm">Set</button>
-              </form>
-            </td>
-            <td>
-              <button
-                :if={u.username != @current_admin.username}
-                id={"delete-#{u.username}"}
-                class="btn btn-error btn-xs"
-                phx-click="delete"
-                phx-value-username={u.username}
-                data-confirm={"Delete #{u.username}?"}
-              >
-                Delete
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <section class="panel p-5">
+        <h2>Create user</h2>
+        <p class="mt-1 text-secondary">Admins can see and change everything in the forge.</p>
+        <.form
+          for={@create_form}
+          id="create-user"
+          phx-submit="create"
+          class="mt-3 grid items-start gap-2.5 md:grid-cols-[1fr_1fr_1fr_auto] [&_.fieldset]:mb-0 [&_.fieldset]:py-0"
+        >
+          <.input
+            field={@create_form[:username]}
+            placeholder="Username"
+            aria-label="Username"
+            autocomplete="off"
+          />
+          <.input
+            field={@create_form[:password]}
+            type="password"
+            placeholder="Password"
+            aria-label="Password"
+            autocomplete="new-password"
+          />
+          <.input
+            field={@create_form[:confirm]}
+            type="password"
+            placeholder="Confirm password"
+            aria-label="Confirm password"
+            autocomplete="new-password"
+          />
+          <.button variant="primary">Create user</.button>
+        </.form>
+      </section>
     </Layouts.admin>
     """
   end

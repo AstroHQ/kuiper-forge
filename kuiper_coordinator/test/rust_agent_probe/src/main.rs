@@ -5,13 +5,14 @@
 //!
 //! 1. AgentStream and UploadLogs without a client cert must get Unauthenticated.
 //! 2. Decode the bundle, save its CA and trust mode, register with its token.
-//! 3. Connect with the issued cert and stream status; wait for a CreateRunner,
-//!    ack it and report the runner Started.
+//! 3. Connect with the issued cert and stream status, with a sample of this machine's CPU,
+//!    memory and storage in it; wait for a CreateRunner, ack it and report the runner Started.
 //! 4. UploadLogs over mTLS.
 //! Prints `PASS <step>` per step and `ALL PASS` at the end; panics on any failure.
 use std::time::Duration;
 
 use kuiper_agent_lib::bundle::{RegistrationBundle, ServerTrustMode};
+use kuiper_agent_lib::host::LocalHost;
 use kuiper_agent_lib::runtime::{self, RunnerCommand};
 use kuiper_agent_lib::{AgentCertStore, AgentConfig, AgentConnector};
 use kuiper_agent_proto::{AgentMessage, AgentServiceClient, AgentStatus, LogBatch, LogRecord};
@@ -87,6 +88,15 @@ async fn main() {
     pass(&format!("registered as {agent_id}"));
 
     // 3. the agent runtime: mTLS stream, first status, commands
+    let mut host = LocalHost::new(dir)
+        .sample()
+        .await
+        .expect("host sample");
+    host.sampled_at_ms = 1_700_000_000_000;
+    pass(&format!(
+        "sampled the host: {} cores, cpu {:?}",
+        host.cpu_cores, host.cpu_usage
+    ));
     let (_status_tx, status_rx) = watch::channel(AgentStatus {
         hostname: "probe-host".into(),
         agent_type: "tart".into(),
@@ -94,6 +104,7 @@ async fn main() {
         max_vms: 2,
         available_slots: 2,
         agent_version: "0.0.0-probe".into(),
+        host: Some(host),
         ..Default::default()
     });
     let cfg = AgentConfig {

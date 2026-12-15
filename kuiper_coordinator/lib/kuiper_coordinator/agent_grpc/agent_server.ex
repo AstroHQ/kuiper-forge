@@ -13,7 +13,7 @@ defmodule KuiperCoordinator.AgentGrpc.AgentServer do
 
   alias Cirunner.Agent.{AgentMessage, AgentStatus, CoordinatorMessage, Ping, UploadLogsResponse}
   alias GRPC.{RPCError, Status}
-  alias KuiperCoordinator.{AgentGrpc, AgentRegistry, Agents}
+  alias KuiperCoordinator.{AgentGrpc, AgentRegistry, Agents, HostMetrics}
   alias KuiperCoordinator.AgentGrpc.Auth
   require Logger
 
@@ -94,7 +94,7 @@ defmodule KuiperCoordinator.AgentGrpc.AgentServer do
     status = await_first_status!()
     agent_type = parse_type!(status.agent_type)
 
-    Agents.sync_metadata(agent_id, status.labels, status.max_vms, status.agent_version)
+    sync_status(agent_id, status)
 
     :ok =
       AgentRegistry.register(agent_id, %{
@@ -123,6 +123,16 @@ defmodule KuiperCoordinator.AgentGrpc.AgentServer do
     after
       AgentRegistry.unregister(agent_id)
     end
+  end
+
+  # what the status says that is kept in the database
+  defp sync_status(agent_id, status) do
+    host = HostMetrics.view(status.host)
+    Agents.sync_metadata(agent_id, status.labels, status.max_vms, status.agent_version, host)
+
+    # the same sample repeats in every status until the agent takes its next one
+    if host && Process.put(:host_sampled_at, host.sampled_at) != host.sampled_at,
+      do: HostMetrics.record(agent_id, status)
   end
 
   defp await_first_status! do
@@ -193,7 +203,7 @@ defmodule KuiperCoordinator.AgentGrpc.AgentServer do
   end
 
   defp handle_agent_msg(%AgentMessage{payload: {:status, status}}, agent_id, pending) do
-    Agents.sync_metadata(agent_id, status.labels, status.max_vms, status.agent_version)
+    sync_status(agent_id, status)
     AgentRegistry.touch(agent_id, status)
     # leaked reservations: acked but the runner row is already gone (Rust, 60 s grace)
     AgentRegistry.reconcile(agent_id, KuiperCoordinator.Runners.names_for_agent(agent_id))

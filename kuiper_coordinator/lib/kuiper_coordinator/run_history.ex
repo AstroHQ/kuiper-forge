@@ -165,7 +165,9 @@ defmodule KuiperCoordinator.RunHistory do
         repository: job[:repository],
         workflow_name: job[:workflow_name],
         job_name: job[:job_name],
-        labels: job[:labels] || [],
+
+        # the pending queue calls them `job_labels`
+        labels: job[:labels] || job[:job_labels] || [],
         queued_at: queued,
         seen_at: seen,
         attempts: 0
@@ -247,6 +249,124 @@ defmodule KuiperCoordinator.RunHistory do
   def runs_since(since_ms),
     do:
       Repo.all(from(r in RunnerRun, where: r.requested_at >= ^since_ms, order_by: r.requested_at))
+
+  @doc """
+  Runner rows that were alive at some point since `since_ms`. Looks back one day before it, so
+  a runner older than that is left out.
+  """
+  def runs_alive_since(since_ms) do
+    from(r in RunnerRun,
+      where: r.requested_at >= ^(since_ms - 86_400_000),
+      where: is_nil(r.finished_at) or r.finished_at >= ^since_ms
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  Runner rows that finished at or after `since_ms`, of one agent when `agent_id` is given. Looks
+  back one day before it for when they were requested.
+  """
+  def runs_finished_since(since_ms, agent_id \\ nil) do
+    from(r in RunnerRun,
+      where: r.requested_at >= ^(since_ms - 86_400_000) and r.finished_at >= ^since_ms,
+      order_by: r.finished_at
+    )
+    |> then(fn q -> if agent_id, do: where(q, [r], r.agent_id == ^agent_id), else: q end)
+    |> Repo.all()
+  end
+
+  @doc "The job rows of `runs`, by job key."
+  def jobs_of(runs) do
+    runs
+    |> Enum.map(& &1.job_key)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+    |> Enum.chunk_every(5_000)
+    |> Enum.flat_map(&jobs_keyed/1)
+    |> Map.new(&{&1.job_key, &1})
+  end
+
+  @doc "The job rows for `keys`, in no order."
+  def jobs_keyed([]), do: []
+  def jobs_keyed(keys), do: Repo.all(from(j in JobRun, where: j.job_key in ^keys))
+
+  def get_job(key), do: Repo.get(JobRun, key)
+
+  @doc "The runner rows made for the job `key` since `since_ms` (when the job was seen), oldest first."
+  def runs_for_job(key, since_ms) do
+    from(r in RunnerRun,
+      where: r.requested_at >= ^since_ms and r.job_key == ^key,
+      order_by: r.requested_at
+    )
+    |> Repo.all()
+  end
+
+  @job_statuses ~w(queued running completed failed cancelled)
+
+  @doc "The statuses `list_jobs/1` filters by."
+  def job_statuses, do: @job_statuses
+
+  @doc """
+  The newest `:limit` job rows, newest seen first. `:status` keeps one of `job_statuses/0`
+  (`failed` includes abandoned jobs), `:search` those whose repository, workflow, job name or key
+  contains the text.
+  """
+  def list_jobs(opts) do
+    from(j in JobRun, order_by: [desc: j.seen_at], limit: ^Keyword.fetch!(opts, :limit))
+    |> job_status(opts[:status])
+    |> search_jobs(opts[:search])
+    |> Repo.all()
+  end
+
+  defp job_status(q, "queued"), do: where(q, [j], is_nil(j.outcome) and is_nil(j.started_at))
+  defp job_status(q, "running"), do: where(q, [j], is_nil(j.outcome) and not is_nil(j.started_at))
+
+  defp job_status(q, "completed"),
+    do: where(q, [j], j.outcome == "ran" and (is_nil(j.conclusion) or j.conclusion == "success"))
+
+  defp job_status(q, "failed") do
+    where(
+      q,
+      [j],
+      j.outcome == "abandoned" or
+        (j.outcome == "ran" and j.conclusion not in ["success", "cancelled"])
+    )
+  end
+
+  defp job_status(q, "cancelled"),
+    do: where(q, [j], j.outcome == "cancelled" or j.conclusion == "cancelled")
+
+  defp job_status(q, _all), do: q
+
+  defp search_jobs(q, search) when search in [nil, ""], do: q
+
+  defp search_jobs(q, search) do
+    # the text is matched as it is, so its own % and _ aren't wildcards
+    pattern = "%" <> String.replace(search, ~r/[\\%_]/, "\\\\\\0") <> "%"
+
+    where(
+      q,
+      [j],
+      ilike(j.repository, ^pattern) or ilike(j.job_name, ^pattern) or
+        ilike(j.workflow_name, ^pattern) or ilike(j.job_key, ^pattern)
+    )
+  end
+
+  @doc "The newest runner row of each of the jobs `keys`, by job key. Looks back to `since_ms`."
+  def last_runs_for_jobs([], _since_ms), do: %{}
+
+  def last_runs_for_jobs(keys, since_ms) do
+    from(r in RunnerRun,
+      where: r.requested_at >= ^since_ms and r.job_key in ^keys,
+      order_by: r.requested_at
+    )
+    |> Repo.all()
+    |> Map.new(&{&1.job_key, &1})
+  end
+
+  @doc "The runner rows for `names`, in no order. Runners from before the history have none."
+  def runs_named([]), do: []
+  def runs_named(names), do: Repo.all(from(r in RunnerRun, where: r.runner_name in ^names))
 
   @doc "Job rows seen at or after `since_ms`, oldest first."
   def jobs_since(since_ms),

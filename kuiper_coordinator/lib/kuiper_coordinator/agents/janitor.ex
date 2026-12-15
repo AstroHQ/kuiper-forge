@@ -1,5 +1,5 @@
 defmodule KuiperCoordinator.Agents.Janitor do
-  @moduledoc "Hourly purge of expired tokens, long-revoked agents (A13, Rust main.rs:672-690) old or over-cap agent logs (agent_logs.rs prune), expired admin sessions and run history past its retention (MX7)."
+  @moduledoc "Hourly purge of expired tokens, long-revoked agents (A13, Rust main.rs:672-690) old or over-cap agent logs (agent_logs.rs prune), expired admin sessions, and run history (MX7) and host samples past their retention."
   use GenServer
   require Logger
 
@@ -30,6 +30,9 @@ defmodule KuiperCoordinator.Agents.Janitor do
 
       r = KuiperCoordinator.RunHistory.prune_expired()
       if r > 0, do: Logger.info("pruned #{r} run history row(s)")
+
+      h = KuiperCoordinator.HostMetrics.prune_expired()
+      if h > 0, do: Logger.info("pruned #{h} host sample(s)")
     rescue
       e -> Logger.warning("agent purge failed: #{Exception.message(e)}")
     end

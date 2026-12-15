@@ -171,6 +171,21 @@ defmodule KuiperCoordinator.RunHistoryTest do
     assert %{forge: "forgejo", repository: "a/b"} = job("forgejo:3")
   end
 
+  test "a job from the pending queue keeps its labels" do
+    {:ok, _} =
+      KuiperCoordinator.Jobs.add_pending(%{
+        job_key: "github:55",
+        forge: "github",
+        job_labels: ["self-hosted", "macos"],
+        agent_labels: ["self-hosted", "macos"],
+        runner_scope: {:org, "o"},
+        repository: "o/r",
+        job_name: "build"
+      })
+
+    assert job("github:55").labels == ["self-hosted", "macos"]
+  end
+
   test "prune drops rows older than the retention (MX7)" do
     :ok = RunHistory.runner_requested(new_runner("p1"))
     :ok = seen_job("github:99")

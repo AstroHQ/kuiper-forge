@@ -102,87 +102,113 @@ defmodule KuiperCoordinatorWeb.Admin.ForgesLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:forges}>
-      <.header>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:forges}
+    >
+      <.page_header crumb="Forges">
         Forges
         <:subtitle>
           The GitHub Apps and Forgejo instances runners are provisioned for. Every change
           reloads the fleet without a restart.
         </:subtitle>
         <:actions>
-          <.link navigate={~p"/admin/forges/github/new"} class="btn btn-primary btn-sm">
-            Add GitHub forge
-          </.link>
-          <.link navigate={~p"/admin/forges/forgejo/new"} class="btn btn-sm">
-            Add Forgejo forge
-          </.link>
-          <.link navigate={~p"/admin/forges/provisioning"} class="btn btn-sm" id="provisioning-link">
+          <.link navigate={~p"/admin/forges/provisioning"} class="btn" id="provisioning-link">
             Provisioning
           </.link>
+          <.link navigate={~p"/admin/forges/forgejo/new"} class="btn">
+            Add Forgejo forge
+          </.link>
+          <.link navigate={~p"/admin/forges/github/new"} class="btn btn-primary">
+            <.icon name="hero-plus" class="size-4" /> Add GitHub forge
+          </.link>
         </:actions>
-      </.header>
+      </.page_header>
 
-      <section class="card bg-base-200 mb-4" id="fleet-state">
-        <div class="card-body py-3">
-          <p :if={match?({:error, _}, @config)} id="fleet-config-error" class="text-error">
-            Fleet is off: {elem(@config, 1)}
-          </p>
-          <p :if={match?({:ok, %{fleet: nil}}, @config)} id="fleet-idle" class="opacity-70">
-            No forges stored, so nothing is provisioned.
-          </p>
-          <p :if={match?({:running, _, _}, @loader)} id="fleet-running" class="text-success">
-            Fleet running on {map_size(elem(@loader, 1))} forge(s).
-          </p>
-          <p :if={match?({:error, _}, @loader)} id="fleet-loader-error" class="text-error">
-            Fleet failed to start: {inspect(elem(@loader, 1))}
-          </p>
+      <section class="panel overflow-hidden">
+        <.panel_header count={@forges != [] && length(@forges)}>
+          Forges
+          <:aside>
+            <div id="fleet-state" class="text-right">
+              <p :if={match?({:error, _}, @config)} id="fleet-config-error" class="text-error">
+                Fleet is off: {elem(@config, 1)}
+              </p>
+              <p :if={match?({:ok, %{fleet: nil}}, @config)} id="fleet-idle" class="text-secondary">
+                No forges stored, so nothing is provisioned.
+              </p>
+              <p
+                :if={match?({:running, _, _}, @loader)}
+                id="fleet-running"
+                class="flex items-center gap-2 text-success"
+              >
+                <span class="size-2 rounded-full bg-success" aria-hidden="true"></span>
+                Fleet running on {map_size(elem(@loader, 1))} forge(s).
+              </p>
+              <p :if={match?({:error, _}, @loader)} id="fleet-loader-error" class="text-error">
+                Fleet failed to start: {inspect(elem(@loader, 1))}
+              </p>
+            </div>
+          </:aside>
+        </.panel_header>
+
+        <.empty :if={@forges == []} id="forges-empty">
+          No forges yet. Add a GitHub App or a Forgejo instance.
+        </.empty>
+
+        <div :if={@forges != []} class="overflow-x-auto">
+          <table class="table" id="forges">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Where</th>
+                <th>Mode</th>
+                <th>Webhook secret</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr :for={f <- @forges} id={"forge-#{f.id}"}>
+                <td class="font-medium">{f.name}</td>
+                <td>{if f.type == :github, do: "GitHub App", else: "Forgejo"}</td>
+                <td :if={f.type == :github}>App ID <code>{f.app_id}</code></td>
+                <td :if={f.type == :forgejo}>
+                  <code>{f.url}</code>
+                  <span class="text-secondary">· {Enum.join(f.scopes, ", ")}</span>
+                </td>
+                <td id={"forge-mode-#{f.id}"}>{mode(f)}</td>
+                <td class="text-secondary">
+                  {if has_secret?(f.webhook_secret), do: "set", else: "none"}
+                </td>
+                <td>
+                  <div class="flex flex-wrap gap-2">
+                    <button
+                      id={"check-forge-#{f.id}"}
+                      class="btn btn-sm"
+                      phx-click="check"
+                      phx-value-id={f.id}
+                    >
+                      Check
+                    </button>
+                    <.link navigate={~p"/admin/forges/#{f.id}/edit"} class="btn btn-sm">Edit</.link>
+                    <button
+                      id={"delete-forge-#{f.id}"}
+                      class="btn btn-error btn-sm"
+                      phx-click="delete"
+                      phx-value-id={f.id}
+                      data-confirm={"Remove #{f.name}? Its runners stop being provisioned."}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
-
-      <p :if={@forges == []} class="opacity-70">
-        No forges yet. Add a GitHub App or a Forgejo instance.
-      </p>
-
-      <table :if={@forges != []} class="table" id="forges">
-        <thead>
-          <tr>
-            <th>Name</th><th>Type</th><th>Where</th><th>Mode</th><th>Webhook secret</th><th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr :for={f <- @forges} id={"forge-#{f.id}"}>
-            <td class="font-medium">{f.name}</td>
-            <td>{if f.type == :github, do: "GitHub App", else: "Forgejo"}</td>
-            <td :if={f.type == :github}>App ID <code>{f.app_id}</code></td>
-            <td :if={f.type == :forgejo}>
-              <code>{f.url}</code>
-              <span class="opacity-70">· {Enum.join(f.scopes, ", ")}</span>
-            </td>
-            <td id={"forge-mode-#{f.id}"}>{mode(f)}</td>
-            <td>{if has_secret?(f.webhook_secret), do: "set", else: "none"}</td>
-            <td class="flex gap-1 justify-end">
-              <button
-                id={"check-forge-#{f.id}"}
-                class="btn btn-xs"
-                phx-click="check"
-                phx-value-id={f.id}
-              >
-                Check
-              </button>
-              <.link navigate={~p"/admin/forges/#{f.id}/edit"} class="btn btn-xs">Edit</.link>
-              <button
-                id={"delete-forge-#{f.id}"}
-                class="btn btn-error btn-xs"
-                phx-click="delete"
-                phx-value-id={f.id}
-                data-confirm={"Remove #{f.name}? Its runners stop being provisioned."}
-              >
-                Remove
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </Layouts.admin>
     """
   end

@@ -186,6 +186,8 @@ eval 'KuiperCoordinator.Release.create_admin("admin")'` (and `reset_admin_passwo
 - `KUIPER_ADMIN_SESSION_TIMEOUT`: session lifetime in seconds (3600), never extended.
 - `KUIPER_COORDINATOR_URL`: agent-facing URL put in registration bundles.
 - `KUIPER_METRICS_RETENTION_DAYS`: run history kept for the metrics page (90).
+- `KUIPER_METRICS_HOST_RETENTION_DAYS`: the agents' host CPU, memory and storage samples kept
+  for the metrics charts (14). Agents send one a minute.
 - `KUIPER_UPDATE_CHECK=false`: stop checking GitHub releases for newer agents
   (on by default; agents behind the newest release get an "available" badge).
 

@@ -230,9 +230,11 @@ if config_env() != :test do
     update_check:
       String.downcase(String.trim(env.("KUIPER_UPDATE_CHECK", "true"))) not in ~w(0 false no off)
 
-  # run history for the metrics page (parity C7/MX7: [metrics] retention_days 90)
+  # run history for the metrics page (parity C7/MX7: [metrics] retention_days 90), and the
+  # agents' host samples, which arrive every minute and so are kept for less
   config :kuiper_coordinator, :metrics,
-    retention_days: env_int.("KUIPER_METRICS_RETENTION_DAYS", "90")
+    retention_days: env_int.("KUIPER_METRICS_RETENTION_DAYS", "90"),
+    host_retention_days: env_int.("KUIPER_METRICS_HOST_RETENTION_DAYS", "14")
 end
 
 if config_env() == :dev do

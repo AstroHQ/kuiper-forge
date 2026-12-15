@@ -125,12 +125,89 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       assert html =~ "agent_mac.local"
       assert html =~ "0.9.1"
       assert has_element?(view, "#agent-status", "Online")
-      assert has_element?(view, "#agent-capacity", "2/5")
-      assert has_element?(view, "#agent-limits", "macOS")
+      assert has_element?(view, "#agent-kind", "Tart")
+      assert has_element?(view, "#agent-capacity", "/ 5 VMs")
+      assert has_element?(view, "#agent-capacity", "/ 2 macOS")
+      assert has_element?(view, "#agent-limits", "1 external")
       assert has_element?(view, "#agent-labels", "sequoia")
-      assert has_element?(view, "#runners #runner-mac-0001", "astro/luna")
+      assert has_element?(view, "#runners #runner-mac-0001", "luna / build")
       refute has_element?(view, "#runner-other-0001")
-      assert has_element?(view, ~s|a[href="/admin/agents/agent_mac/logs"]|)
+      assert has_element?(view, "#agent-runner-count", "1")
+
+      # the tabs are pages of their own, and the agent's nav item is Agents
+      for tab <- ["", "/runners", "/images", "/logs"] do
+        assert has_element?(view, ~s|#agent-tabs a[href="/admin/agents/agent_mac#{tab}"]|)
+      end
+
+      assert has_element?(view, ~s|#agent-tabs a[aria-current="page"]|, "Overview")
+      assert has_element?(view, ~s|#admin-nav a[aria-current="page"]|, "Agents")
+    end
+
+    test "the Runners tab lists every active runner with its phase", %{conn: conn} do
+      agent!("agent_a")
+      now = System.system_time(:millisecond)
+
+      for {name, job, times} <- [
+            {"r-job", "build",
+             %{acked_at: now - 50_000, started_at: now - 40_000, job_started_at: now - 30_000}},
+            {"r-boot", "test", %{acked_at: now - 5_000}},
+            {"r-old", "lint", nil}
+          ] do
+        runner!(name, "agent_a", %{
+          job_key: "github:#{name}",
+          job_name: job,
+          repository: "astro/app"
+        })
+
+        if times do
+          KuiperCoordinator.RunHistory.insert_run!(
+            Map.merge(
+              %{
+                runner_name: name,
+                agent_id: "agent_a",
+                hostname: "agent_a.local",
+                agent_type: "tart",
+                forge: "github",
+                requested_at: now - 60_000,
+                image: "tahoe"
+              },
+              times
+            )
+          )
+        end
+      end
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_a/runners")
+
+      assert has_element?(view, "#stat-runners", "3")
+      assert has_element?(view, ~s|#agent-tabs a[aria-current="page"]|, "Runners")
+      assert has_element?(view, "#runner-r-job", "Running")
+      assert has_element?(view, "#runner-r-job", "tahoe")
+      assert has_element?(view, "#runner-r-job", "app / build")
+      assert has_element?(view, "#runner-r-boot", "Starting")
+      # a runner the history doesn't know
+      assert has_element?(view, "#runner-r-old", "Active")
+
+      # a runner's row opens its job in the drawer, and the drawer's URL closes it
+      view |> element("#runner-r-job") |> render_click()
+      assert_patch(view, ~p"/admin/agents/agent_a/runners?#{[job: "github:r-job"]}")
+      assert has_element?(view, "#job-drawer")
+    end
+
+    test "range and percentile are in the URL, and an unknown one falls back", %{conn: conn} do
+      agent!("agent_mac")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac?range=7d&pct=p95")
+      assert has_element?(view, ~s|#agent-range option[value="7d"][selected]|)
+      assert has_element?(view, ~s|#percentile a[aria-current="true"]|, "P95")
+
+      view |> form("#agent-range", %{"range" => "1h"}) |> render_change()
+      assert_patch(view, ~p"/admin/agents/agent_mac?#{[range: "1h", pct: "p95"]}")
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac?range=nope&pct=p12")
+      assert has_element?(view, ~s|#agent-range option[value="24h"][selected]|)
+      assert has_element?(view, ~s|#percentile a[aria-current="true"]|, "P50")
+      # nothing finished: unknown, not zero
+      assert has_element?(view, "#perf-queue [data-value]", "—")
     end
 
     test "dashboard links each agent to its page", %{conn: conn} do
@@ -142,20 +219,31 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     test "availability switch persists across a reload", %{conn: conn} do
       agent!("agent_mac")
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac")
-      refute has_element?(view, "#agent-status", "Unavailable")
+      refute has_element?(view, "#agent-status", "paused")
+      assert has_element?(view, "#available-agent_mac", "Pause agent")
       view |> element("#available-agent_mac") |> render_click()
       assert Agents.get_agent("agent_mac").unavailable_at
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac")
-      assert has_element?(view, "#agent-status", "Unavailable")
-      view |> element("#available-agent_mac") |> render_click()
+      # it isn't connected, and the pause is kept for when it is
+      assert has_element?(view, "#agent-status", "Offline, paused")
+      # the notices stay on every tab
+      assert has_element?(view, "#agent-notice-paused")
+      assert has_element?(view, "#agent-notice-offline")
+      {:ok, logs, _} = live(conn, ~p"/admin/agents/agent_mac/logs")
+      assert has_element?(logs, "#agent-notice-paused")
+
+      # the logs tab resumes it too
+      assert has_element?(logs, "#available-agent_mac", "Resume agent")
+      logs |> element("#available-agent_mac") |> render_click()
       refute Agents.get_agent("agent_mac").unavailable_at
+      refute has_element?(logs, "#agent-notice-paused")
     end
 
-    test "revoke marks the agent revoked and goes back to the dashboard", %{conn: conn} do
+    test "revoke marks the agent revoked and goes back to the agents", %{conn: conn} do
       agent!("agent_mac")
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac")
 
-      assert {:error, {:live_redirect, %{to: "/admin/dashboard"}}} =
+      assert {:error, {:live_redirect, %{to: "/admin/agents"}}} =
                view |> element("#revoke") |> render_click()
 
       assert Agents.get_agent("agent_mac").revoked_at
@@ -183,7 +271,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       {:ok, view, html} = live(conn, ~p"/admin/agents/agent_mac/logs?level=error")
       assert html =~ "then an error"
       refute html =~ "first info"
-      assert has_element?(view, "#level option[selected][value=error]")
+      assert has_element?(view, "#level input[checked][value=error]")
+      assert has_element?(view, "#log-count", "1")
     end
 
     test "malformed level and before params are ignored (F15)", %{conn: conn} do
@@ -283,20 +372,45 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
       assert messages(view) == ["old line", "pushed line", "later line"]
     end
 
-    test "live tail and paging controls are hand-written Tailwind, not daisyUI btn",
-         %{conn: conn} do
+    test "jump, older and newest controls", %{conn: conn} do
       agent!("agent_mac")
       for i <- 1..501, do: log!("agent_mac", i, 3, "line #{i}")
 
       {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac/logs")
-      refute has_element?(view, "#log-jump.btn")
       assert has_element?(view, "#log-jump")
-      refute has_element?(view, "#older-logs.btn")
       assert has_element?(view, "#older-logs")
+      assert has_element?(view, "#log-count", "500")
 
       view |> element("#older-logs") |> render_click()
-      refute has_element?(view, "#newest-logs.btn")
       assert has_element?(view, "#newest-logs")
+      assert has_element?(view, "#log-count", "1")
+    end
+
+    test "search keeps lines whose message or target has the text, and stays in the URL",
+         %{conn: conn} do
+      agent!("agent_mac")
+      log!("agent_mac", 1_000, 3, "Creating runner mac-1")
+      log!("agent_mac", 2_000, 3, "heartbeat ok")
+      log!("agent_mac", 3_000, 1, "100% of the disk is used")
+
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac/logs")
+      view |> form("#log-filter", %{"q" => "RUNNER", "level" => "trace"}) |> render_change()
+      assert_patch(view, ~p"/admin/agents/agent_mac/logs?q=RUNNER")
+      assert messages(view) == ["Creating runner mac-1"]
+
+      # the text is matched as written: % is not a wildcard
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac/logs?q=100%25")
+      assert messages(view) == ["100% of the disk is used"]
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac/logs?q=h%25k")
+      assert messages(view) == []
+      assert has_element?(view, "#log-empty", "No log lines match")
+
+      # the live tail appends only what matches
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_mac/logs?live=1&q=runner")
+      log!("agent_mac", 4_000, 3, "heartbeat ok")
+      log!("agent_mac", 5_000, 3, "Runner mac-1 registered")
+      send(view.pid, :tail)
+      assert messages(view) == ["Creating runner mac-1", "Runner mac-1 registered"]
     end
 
     test "a batch stored right after the live page's snapshot query still shows up",
@@ -414,7 +528,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         images: @images
       })
 
-      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_img")
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_img/images")
       assert html =~ "macos-15"
       assert html =~ "ghcr.io/astro/macos:15"
       assert html =~ "2026-11-30 00:53 UTC"
@@ -432,7 +546,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     test "an UpdateImagesResult shows which images updated and which failed", %{conn: conn} do
       alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
       agent!("agent_res")
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_res")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_res/images")
 
       result = fn images, success, error ->
         {:agent_event, "agent_res",
@@ -499,7 +613,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         images: @digest_images
       })
 
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_dig")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_dig/images")
 
       check = fn name, state ->
         has_element?(view, "#image-#{name}-check[data-state=#{state}]")
@@ -533,7 +647,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         images: @digest_images
       })
 
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_chk")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_chk/images")
 
       view |> element("#check-images") |> render_click()
       assert has_element?(view, "#flash-info", "Image check sent")
@@ -576,8 +690,8 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         images: @digest_images
       })
 
-      {:ok, clicker, _} = live(conn, ~p"/admin/agents/agent_tabs")
-      {:ok, watcher, _} = live(conn, ~p"/admin/agents/agent_tabs")
+      {:ok, clicker, _} = live(conn, ~p"/admin/agents/agent_tabs/images")
+      {:ok, watcher, _} = live(conn, ~p"/admin/agents/agent_tabs/images")
 
       clicker |> element("#check-images") |> render_click()
 
@@ -611,7 +725,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     test "an update result shows skipped images as already current", %{conn: conn} do
       alias Cirunner.Agent.{CommandResult, ImageUpdate, UpdateImagesResult}
       agent!("agent_skip")
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_skip")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_skip/images")
 
       send(
         view.pid,
@@ -665,7 +779,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
         images: @digest_images
       })
 
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_prechk")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_prechk/images")
       assert has_element?(view, "#update-images-all")
       refute has_element?(view, "#check-images")
 
@@ -678,14 +792,14 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     test "an agent without image-update support says so and has no buttons", %{conn: conn} do
       agent!("agent_old")
       image_agent!("agent_old", %AgentStatus{hostname: "agent_old"})
-      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_old")
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_old/images")
       assert html =~ "doesn&#39;t support image updates"
       refute has_element?(view, "#update-images-all")
     end
 
     test "the schedule form saves an interval, and can be switched off", %{conn: conn} do
       agent!("agent_sched")
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched/images")
 
       html =
         view
@@ -713,7 +827,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
 
     test "an enabled schedule with an empty interval shows an error, not a crash", %{conn: conn} do
       agent!("agent_sched")
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched/images")
 
       html =
         view
@@ -727,7 +841,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
     test "the page's schedule times follow scheduled runs without a reload", %{conn: conn} do
       agent!("agent_sched")
       {:ok, s} = ImageUpdates.put_schedule("agent_sched", %{interval_hours: 1})
-      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_sched")
+      {:ok, view, html} = live(conn, ~p"/admin/agents/agent_sched/images")
       refute html =~ "Last scheduled update"
 
       {:ok, _} = ImageUpdates.mark_run(s, ~U[2026-12-07 15:00:00.000000Z])
@@ -739,7 +853,7 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLiveTest do
 
     test "a save_schedule event without params is ignored, not a crash", %{conn: conn} do
       agent!("agent_sched")
-      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched")
+      {:ok, view, _} = live(conn, ~p"/admin/agents/agent_sched/images")
       render_hook(view, "save_schedule", %{})
       assert render(view) =~ "image-schedule"
       assert is_nil(ImageUpdates.get_schedule("agent_sched"))

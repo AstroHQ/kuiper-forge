@@ -111,8 +111,13 @@ defmodule KuiperCoordinatorWeb.Admin.ForgeFormLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:forges}>
-      <.header>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:forges}
+    >
+      <.page_header crumb={@page_title} back={{"Forges", ~p"/admin/forges"}}>
         {@page_title}
         <:subtitle :if={@forge.type == :forgejo}>
           A Forgejo instance and the orgs, repos or users (<code>org</code>, <code>owner/repo</code>, <code>@user</code>, or <code>*</code>) runners are made for.
@@ -122,18 +127,18 @@ defmodule KuiperCoordinatorWeb.Admin.ForgeFormLive do
           A GitHub App. Its ID and key came from the Add GitHub forge flow; paste a new key here
           to rotate it.
         </:subtitle>
-      </.header>
+      </.page_header>
 
       <div
         :for={msg <- base_errors(@form)}
         id="forge-base-error"
         role="alert"
-        class="alert alert-error mb-4"
+        class="alert alert-error"
       >
         {msg}
       </div>
 
-      <.form for={@form} id="forge-form" phx-submit="save" class="max-w-xl space-y-2">
+      <.form for={@form} id="forge-form" phx-submit="save" class="panel max-w-2xl space-y-1 p-5">
         <.input field={@form[:name]} label="Name (no spaces or ':')" />
         <%= if @forge.type == :github do %>
           <.input field={@form[:app_id]} type="number" label="App ID" />
@@ -181,7 +186,7 @@ defmodule KuiperCoordinatorWeb.Admin.ForgeFormLive do
           field={@form[:runner_scope]}
           label="Runner scope (fixed capacity), like org or owner/repo"
         />
-        <div class="flex gap-2">
+        <div class="flex gap-2 pt-2">
           <.button class="btn btn-primary">Save</.button>
           <.link navigate={~p"/admin/forges"} class="btn">Cancel</.link>
         </div>

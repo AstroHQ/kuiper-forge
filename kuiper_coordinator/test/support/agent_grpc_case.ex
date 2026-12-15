@@ -156,6 +156,7 @@ defmodule KuiperCoordinator.AgentGrpcCase do
            labels: Keyword.get(opts, :labels, ["self-hosted", "macOS"]),
            max_vms: Keyword.get(opts, :max_vms, 2),
            agent_version: Keyword.get(opts, :agent_version, "0.9.1"),
+           host: Keyword.get(opts, :host),
            # the coordinator ignores this; identity comes from the cert
            agent_id: Keyword.get(opts, :agent_id, "agent_spoofed")
          }}
