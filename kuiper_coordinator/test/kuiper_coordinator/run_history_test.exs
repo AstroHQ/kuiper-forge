@@ -186,6 +186,49 @@ defmodule KuiperCoordinator.RunHistoryTest do
     assert job("github:55").labels == ["self-hosted", "macos"]
   end
 
+  test "activity counts the runners and waiting jobs open at each point" do
+    run = fn name, from, to ->
+      RunHistory.insert_run!(%{
+        runner_name: name,
+        agent_id: "a",
+        hostname: "a.local",
+        agent_type: "tart",
+        requested_at: from,
+        finished_at: to
+      })
+    end
+
+    job = fn key, seen, attrs ->
+      RunHistory.insert_job!(
+        Map.merge(%{job_key: key, forge: "github", queued_at: seen, seen_at: seen}, attrs)
+      )
+    end
+
+    t = 1_000_000_000
+    run.("r1", t, t + 25)
+    run.("r2", t + 10, nil)
+    run.("r3", t + 40, t + 45)
+    # began before the range and still there
+    run.("r0", t - 500, nil)
+    # over before the range
+    run.("gone", t - 500, t - 100)
+
+    job.("github:1", t + 5, %{first_runner_at: t + 15})
+    # left the queue without a runner, at once
+    job.("github:2", t + 20, %{outcome: "gone"})
+    job.("github:3", t + 30, %{})
+    job.("github:0", t - 50, %{started_at: t + 10})
+
+    a = RunHistory.activity(t, t + 40, 5)
+    assert a.times == Enum.map([0, 10, 20, 30, 40], &(t + &1))
+    assert a.running == [2, 3, 3, 2, 3]
+    assert a.queued == [1, 1, 0, 1, 1]
+
+    # the last point is now, whatever the step rounds to
+    assert %{times: [_, _, last], running: [2, 3, 3]} = RunHistory.activity(t, t + 41, 3)
+    assert last == t + 41
+  end
+
   test "prune drops rows older than the retention (MX7)" do
     :ok = RunHistory.runner_requested(new_runner("p1"))
     :ok = seen_job("github:99")

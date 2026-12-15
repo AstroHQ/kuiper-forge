@@ -146,6 +146,21 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLiveTest do
     refute has_element?(view, "#log-view", "too quiet to show")
     assert has_element?(view, "#log-count", "3")
 
+    # two agents' uploads can commit out of id order: a row below one already shown still gets in, in place
+    late = log!("agent_a", System.os_time(:microsecond), 3, "committed late")
+    newer = log!("agent_b", System.os_time(:microsecond), 3, "committed first")
+    Repo.delete!(late)
+    send(view.pid, :new_logs)
+    assert has_element?(view, "#log-view", "committed first")
+
+    Repo.insert!(%{late | __meta__: %Ecto.Schema.Metadata{state: :built, source: "agent_logs"}})
+    send(view.pid, :new_logs)
+    html = view |> element("#log-view") |> render()
+    assert html =~ "committed late"
+    at = &(html |> :binary.match(&1) |> elem(0))
+    assert at.("committed late") < at.("committed first")
+    assert newer.id > late.id
+
     # without live, an upload doesn't change the page
     {:ok, still, _} = live(conn, ~p"/admin/logs")
     :ok = Agents.insert_log_batch("agent_b", records.("INFO", "arrived later"), 0)

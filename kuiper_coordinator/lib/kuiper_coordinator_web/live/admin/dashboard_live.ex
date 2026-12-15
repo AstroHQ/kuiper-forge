@@ -9,12 +9,10 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLive do
 
   alias KuiperCoordinator.{AgentRegistry, RunHistory}
   alias KuiperCoordinator.Admin.{Dashboard, Fleet}
-  alias KuiperCoordinator.RunHistory.Summary
   alias KuiperCoordinatorWeb.{AgentChrome, AgentGrid, JobDrawer}
 
   @refresh_ms 5_000
   @chart_points 60
-  @day_ms 86_400_000
 
   @impl true
   def mount(_params, _session, socket) do
@@ -43,20 +41,10 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLive do
     now = System.system_time(:millisecond)
     since = now - Fleet.range_ms(socket.assigns.range)
 
-    # a job still waiting at `since` was seen before it
-    activity =
-      Summary.activity(
-        RunHistory.run_spans_alive_since(since),
-        RunHistory.job_waits_since(since - @day_ms),
-        since,
-        now,
-        @chart_points
-      )
-
     assign(socket,
       dash: dash,
       failures_24h: dash.failures_24h,
-      activity: activity,
+      activity: RunHistory.activity(since, now, @chart_points),
       job: JobDrawer.load(socket.assigns.job_key, dash)
     )
   end

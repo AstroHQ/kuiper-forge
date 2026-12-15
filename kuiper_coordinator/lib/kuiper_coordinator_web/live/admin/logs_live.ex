@@ -69,19 +69,21 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLive do
 
   defp load(socket) do
     %{min_level: min_level, before: before} = socket.assigns
-    # taken before the page, so a line stored in between is appended, never lost
-    last_id = Agents.last_fleet_log_id()
-    lines = Agents.fleet_logs(min_level, before, @page_size, opts(socket.assigns))
+    # one top for the page and for what is below it: a line stored in between would move the scan
+    top = before || Agents.last_fleet_log_id() + 1
+    lines = Agents.fleet_logs(min_level, top, @page_size, opts(socket.assigns))
 
     older =
       if length(lines) == @page_size,
         do: List.last(lines).id,
-        else: Agents.fleet_logs_below(before || last_id + 1, opts(socket.assigns))
+        else: Agents.fleet_logs_below(top, opts(socket.assigns))
 
     socket
-    |> assign(older: older, empty?: lines == [], last_id: last_id, count: length(lines))
+    |> assign(older: older, empty?: lines == [], shown: ids(lines), count: length(lines))
     |> stream(:lines, Enum.reverse(lines), reset: true)
   end
+
+  defp ids(lines), do: MapSet.new(lines, & &1.id)
 
   defp follow(socket, live?) do
     cond do
@@ -100,21 +102,31 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLive do
 
   @impl true
   def handle_info(:new_logs, %{assigns: %{live?: true}} = socket) do
-    %{min_level: min_level, last_id: last_id} = socket.assigns
-    # read before the lines: a batch stored in between is above it and comes with the next message
-    newest = Agents.last_fleet_log_id()
-    lines = Agents.fleet_logs_after(min_level, last_id, @page_size, opts(socket.assigns))
+    %{min_level: min_level, shown: shown, count: count} = socket.assigns
 
-    # with a filter, lines that don't match still move the cursor on
-    last_id = Enum.reduce(lines, max(last_id, newest), &max(&1.id, &2))
-    socket = Enum.reduce(lines, socket, &stream_insert(&2, :lines, &1, limit: -@page_size))
+    # the newest page again, not "rows after the last id": two agents' uploads can commit out of id order,
+    # so a row can turn up below one already shown
+    page = Agents.fleet_logs(min_level, nil, @page_size, opts(socket.assigns))
+    new = page |> Enum.reject(&MapSet.member?(shown, &1.id)) |> Enum.reverse()
+    newest_shown = Enum.max(shown, fn -> 0 end)
 
-    {:noreply,
-     assign(socket,
-       last_id: last_id,
-       empty?: socket.assigns.empty? and lines == [],
-       count: min(socket.assigns.count + length(lines), @page_size)
-     )}
+    socket =
+      cond do
+        new == [] ->
+          socket
+
+        hd(new).id > newest_shown ->
+          new
+          |> Enum.reduce(socket, &stream_insert(&2, :lines, &1, limit: -@page_size))
+          |> assign(count: min(count + length(new), @page_size))
+
+        true ->
+          socket
+          |> stream(:lines, Enum.reverse(page), reset: true)
+          |> assign(count: length(page))
+      end
+
+    {:noreply, assign(socket, shown: ids(page), empty?: socket.assigns.empty? and page == [])}
   end
 
   def handle_info(:new_logs, socket), do: {:noreply, socket}

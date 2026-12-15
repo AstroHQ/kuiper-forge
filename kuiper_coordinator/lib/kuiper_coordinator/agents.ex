@@ -518,22 +518,6 @@ defmodule KuiperCoordinator.Agents do
   @doc "The newest stored log row's id across every agent, 0 when there are none."
   def last_fleet_log_id, do: Repo.one(from(l in LogLine, select: max(l.id)), log: false) || 0
 
-  @doc """
-  Every agent's lines stored after row `after_id`, in insertion order, at most `limit` (the
-  newest ones when there are more). `opts` as `fleet_logs/4`.
-  """
-  def fleet_logs_after(min_level, after_id, limit, opts \\ []) do
-    from(l in LogLine,
-      where: l.level <= ^min_level and l.id > ^after_id,
-      order_by: [desc: l.id],
-      limit: ^limit
-    )
-    |> then(fn q -> if id = opts[:agent_id], do: where(q, [l], l.agent_id == ^id), else: q end)
-    |> search_logs(opts[:search])
-    |> Repo.all()
-    |> Enum.reverse()
-  end
-
   def log_cursor(%LogLine{ts: ts, seq: seq}), do: "#{ts}_#{seq}"
 
   def parse_log_cursor(cursor) when is_binary(cursor) do

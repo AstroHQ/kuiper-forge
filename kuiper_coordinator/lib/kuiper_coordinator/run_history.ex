@@ -251,18 +251,6 @@ defmodule KuiperCoordinator.RunHistory do
       Repo.all(from(r in RunnerRun, where: r.requested_at >= ^since_ms, order_by: r.requested_at))
 
   @doc """
-  Runner rows that were alive at some point since `since_ms`. Looks back one day before it, so
-  a runner older than that is left out.
-  """
-  def runs_alive_since(since_ms) do
-    from(r in RunnerRun,
-      where: r.requested_at >= ^(since_ms - 86_400_000),
-      where: is_nil(r.finished_at) or r.finished_at >= ^since_ms
-    )
-    |> Repo.all()
-  end
-
-  @doc """
   Runner rows that finished at or after `since_ms`, of one agent when `agent_id` is given. Looks
   back one day before it for when they were requested.
   """
@@ -388,35 +376,69 @@ defmodule KuiperCoordinator.RunHistory do
   def runs_named([]), do: []
   def runs_named(names), do: Repo.all(from(r in RunnerRun, where: r.runner_name in ^names))
 
-  @doc "`{requested_at, finished_at}` of the rows `runs_alive_since/1` returns, for `Summary.activity/5`."
-  def run_spans_alive_since(since_ms) do
-    from(r in RunnerRun,
-      where: r.requested_at >= ^(since_ms - 86_400_000),
-      where: is_nil(r.finished_at) or r.finished_at >= ^since_ms,
-      select: {r.requested_at, r.finished_at}
-    )
-    |> Repo.all()
+  @doc """
+  How many runners existed and how many jobs waited for one at `points` moments from `since` to
+  `now` (unix millis): `%{times:, running:, queued:}`. A job waits from its first sighting until
+  a runner is made for it. Counted in the database, so a long range costs the page no more rows.
+  """
+  def activity(since, now, points) do
+    step = max(div(now - since, points - 1), 1)
+    times = for i <- 0..(points - 1), do: if(i == points - 1, do: now, else: since + i * step)
+    args = [since, now, step, points]
+
+    # looks back one day, so a runner older than that is left out
+    running =
+      open_at(
+        """
+        SELECT requested_at AS f, finished_at AS t FROM runner_runs
+        WHERE requested_at >= $1::bigint - 86400000 AND (finished_at IS NULL OR finished_at >= $1::bigint)
+        """,
+        args
+      )
+
+    # a job still waiting at `since` was seen before it
+    queued =
+      open_at(
+        """
+        SELECT seen_at AS f,
+          COALESCE(first_runner_at, started_at, completed_at,
+            CASE WHEN outcome IS NOT NULL THEN seen_at END) AS t
+        FROM job_runs WHERE seen_at >= $1::bigint - 86400000
+        """,
+        args
+      )
+
+    %{times: times, running: running, queued: queued}
   end
 
-  @doc """
-  `{seen_at, until}` of the jobs seen at or after `since_ms`: how long each waited for a runner.
-  `until` is nil for a job that still waits.
-  """
-  def job_waits_since(since_ms) do
-    from(j in JobRun,
-      where: j.seen_at >= ^since_ms,
-      select:
-        {j.seen_at,
-         fragment(
-           "COALESCE(?, ?, ?, CASE WHEN ? IS NOT NULL THEN ? END)",
-           j.first_runner_at,
-           j.started_at,
-           j.completed_at,
-           j.outcome,
-           j.seen_at
-         )}
-    )
-    |> Repo.all()
+  # how many `spans` rows (f to t, t null while it goes on) are open at each point: each row is +1 at the
+  # first point at or after f and -1 at the first at or after t, summed per point, then added up
+  defp open_at(spans, [_since, _now, _step, points] = args) do
+    point = fn v ->
+      """
+      CASE WHEN #{v} > $2::bigint THEN $4::bigint
+           WHEN #{v} <= $1::bigint THEN 0
+           ELSE LEAST((#{v} - $1::bigint + $3::bigint - 1) / $3::bigint, $4::bigint - 1) END
+      """
+    end
+
+    %{rows: rows} =
+      Repo.query!(
+        """
+        WITH spans AS (#{spans})
+        SELECT p, SUM(d)::bigint FROM (
+          SELECT #{point.("f")} AS p, 1 AS d FROM spans
+          UNION ALL
+          SELECT #{point.("GREATEST(f, t)")} AS p, -1 AS d FROM spans WHERE t IS NOT NULL
+        ) changes GROUP BY p
+        """,
+        args
+      )
+
+    changes = Map.new(rows, fn [p, d] -> {p, d} end)
+
+    0..(points - 1)
+    |> Enum.scan(0, &(&2 + Map.get(changes, &1, 0)))
   end
 
   @doc "Job rows seen at or after `since_ms`, oldest first."

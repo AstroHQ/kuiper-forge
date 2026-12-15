@@ -143,15 +143,6 @@ defmodule KuiperCoordinator.RunHistory.SummaryTest do
     assert Enum.find(perf.metrics, &(&1.key == :runtime)).total.p50 == 8_000
   end
 
-  test "activity counts what is open at each point" do
-    runs = [{0, 25}, {10, nil}, {40, 45}]
-    waits = [{5, 15}, {20, 20}, {30, nil}]
-    a = Summary.activity(runs, waits, 0, 40, 5)
-    assert a.times == [0, 10, 20, 30, 40]
-    assert a.running == [1, 2, 2, 1, 2]
-    assert a.queued == [0, 1, 0, 1, 1]
-  end
-
   test "polling jobs with no runner name use the runner that completed them" do
     ok = %{run("b", 20_000, "completed") | job_key: "forgejo:9", started_at: 25_000}
 

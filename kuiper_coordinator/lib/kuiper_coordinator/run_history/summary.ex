@@ -492,35 +492,6 @@ defmodule KuiperCoordinator.RunHistory.Summary do
     end)
   end
 
-  @doc """
-  How many runners existed and how many jobs waited for one at `points` moments from `since` to
-  `now`. `runs` and `waits` are `{from, until}` pairs, `until` nil while it goes on
-  (`RunHistory.run_spans_alive_since/1`, `RunHistory.job_waits_since/1`).
-  """
-  def activity(runs, waits, since, now, points) do
-    step = max(div(now - since, points - 1), 1)
-    times = for i <- 0..(points - 1), do: if(i == points - 1, do: now, else: since + i * step)
-    %{times: times, running: open_at(runs, times), queued: open_at(waits, times)}
-  end
-
-  # how many spans are open at each of `times` (ascending): those begun less those ended, in one pass
-  defp open_at(spans, times) do
-    begun = spans |> Enum.map(&elem(&1, 0)) |> Enum.sort()
-    ended = Enum.sort(for {from, to} <- spans, to != nil, do: max(from, to))
-
-    {counts, _, _} =
-      Enum.reduce(times, {[], {begun, 0}, {ended, 0}}, fn t, {counts, begun, ended} ->
-        {_, b} = begun = passed(begun, t)
-        {_, e} = ended = passed(ended, t)
-        {[b - e | counts], begun, ended}
-      end)
-
-    Enum.reverse(counts)
-  end
-
-  defp passed({[at | rest], n}, t) when at <= t, do: passed({rest, n + 1}, t)
-  defp passed(state, _t), do: state
-
   @doc "Durations as the fleet pages write them: `8s`, `1m 11s`, `2h 5m`, and a dash for none."
   def fmt_short(nil), do: "—"
   def fmt_short(ms) when ms < 1_000, do: "#{ms}ms"
