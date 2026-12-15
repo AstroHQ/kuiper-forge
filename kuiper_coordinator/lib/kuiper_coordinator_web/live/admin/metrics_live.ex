@@ -1,35 +1,82 @@
 defmodule KuiperCoordinatorWeb.Admin.MetricsLive do
   @moduledoc """
-  Metrics (parity UI6, #67; Rust admin/metrics_routes.rs + metrics.html): range tabs
-  24h/7d/30d/90d (unknown -> 7d), header stats, outcome/provision/step/wait charts (Chart.js
-  via the `MetricsCharts` hook, data in an escaped attribute), per-agent and per-image tables,
-  runner installs and the job wait breakdown. Also the agent page's 7-day card.
+  Fleet metrics (parity UI6, #67; Rust admin/metrics_routes.rs + metrics.html). The hosts' CPU,
+  memory and storage, CI timings at P50 or P95 and a sortable comparison of the agents (resources
+  as they are now, timings over the range), then the runner provisioning detail:
+  header stats, outcome/provision/step/wait charts (Chart.js via the `MetricsCharts` hook, data
+  in an escaped attribute), per-agent and per-image tables, runner installs and the job wait
+  breakdown. Provider, range (unknown -> 7d), percentile and sort are in the URL.
   """
   use KuiperCoordinatorWeb, :live_view
 
-  alias KuiperCoordinator.RunHistory
+  import KuiperCoordinatorWeb.MetricsComponents
+
+  alias KuiperCoordinator.Admin.{Dashboard, Fleet}
+  alias KuiperCoordinator.{Agents, HostMetrics, RunHistory}
   alias KuiperCoordinator.RunHistory.Summary
 
-  @week_ms 7 * 86_400_000
+  @resources ~w(cpu memory storage)
+  @sorts ~w(agent jobs queue runner runtime) ++ @resources
+
+  defdelegate success_status(pct), to: KuiperCoordinatorWeb.MetricsComponents
 
   @impl true
-  def mount(_params, _session, socket), do: {:ok, assign(socket, page_title: "Metrics")}
+  def mount(_params, _session, socket), do: {:ok, assign(socket, page_title: "Fleet metrics")}
 
   @impl true
   def handle_params(params, _uri, socket) do
     range = Summary.parse_range(params["range"])
     now = System.system_time(:millisecond)
     since = now - Summary.range_ms(range)
-    runs = RunHistory.runs_since(since)
-    jobs = RunHistory.jobs_since(since)
+    all_runs = RunHistory.runs_since(since)
+    registered = Agents.list_agents()
+
+    # an agent with no runs in the range still has a host to show
+    providers =
+      (all_runs ++ registered)
+      |> Enum.map(& &1.agent_type)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    provider = if params["provider"] in providers, do: params["provider"], else: ""
+
+    host_ids =
+      if provider == "",
+        do: :all,
+        else: for(a <- registered, a.agent_type == provider, do: a.agent_id)
+
+    hosts = HostMetrics.current(host_ids)
+    of_provider = fn runs -> Enum.filter(runs, &(provider == "" or &1.agent_type == provider)) end
+
+    runs = of_provider.(all_runs)
+    jobs = jobs_of(RunHistory.jobs_since(since), runs, provider)
+    finished = of_provider.(RunHistory.runs_finished_since(since))
+    finished_jobs = RunHistory.jobs_of(finished)
 
     agents = Summary.by_agent(runs)
     steps = Summary.step_names(runs)
+    pct = if params["pct"] == "p95", do: :p95, else: :p50
+    sort = if params["sort"] in @sorts, do: params["sort"], else: "jobs"
+    dir = if params["dir"] in ~w(asc desc), do: params["dir"], else: default_dir(sort)
 
     {:noreply,
      assign(socket,
        range: range,
+       provider: provider,
+       providers: Enum.sort(providers),
+       pct: pct,
+       sort: sort,
+       dir: dir,
        runs: runs,
+       host: HostMetrics.total(Map.values(hosts)),
+       host_series: HostMetrics.series(since, now, host_ids),
+       perf: Summary.performance(finished, finished_jobs, since, now),
+       compare:
+         finished
+         |> Summary.performance_by_agent(finished_jobs, since)
+         |> with_hosts(hosts, registered)
+         |> sorted(sort, dir, pct),
+       states: Map.new(Dashboard.build().agents, &{&1.agent_id, Fleet.state(&1)}),
        all: Summary.total(runs),
        agents: agents,
        images: Summary.by_image(runs),
@@ -40,424 +87,446 @@ defmodule KuiperCoordinatorWeb.Admin.MetricsLive do
      )}
   end
 
-  ## views shared with the agent page
+  # jobs have no provider, so with one chosen they're the jobs its runners were made for
+  defp jobs_of(jobs, _runs, ""), do: jobs
 
-  @doc "The agent page's card: its runners over the last week, nil when it ran none."
-  def agent_performance(agent_id) do
-    since = System.system_time(:millisecond) - @week_ms
-
-    since
-    |> RunHistory.runs_since()
-    |> Enum.filter(&(&1.agent_id == agent_id))
-    |> Summary.by_agent()
-    |> List.first()
+  defp jobs_of(jobs, runs, _provider) do
+    keys = for r <- runs, r.job_key, into: MapSet.new(), do: r.job_key
+    Enum.filter(jobs, &(&1.job_key in keys))
   end
 
-  @doc "ok >= 95%, warn >= 80%, else bad; idle before anything finished."
-  def success_status(nil), do: :idle
-  def success_status(p) when p >= 95.0, do: :ok
-  def success_status(p) when p >= 80.0, do: :warn
-  def success_status(_), do: :bad
+  # each row gets its host's current figures, and a host with no finished runs gets a row too
+  defp with_hosts(rows, hosts, registered) do
+    have = MapSet.new(rows, & &1.agent_id)
+    none = Summary.stat([])
 
-  def pct(nil), do: "-"
-  def pct(p), do: :erlang.float_to_binary(p * 1.0, decimals: 1) <> "%"
+    idle =
+      for a <- registered, is_map_key(hosts, a.agent_id), a.agent_id not in have do
+        %{
+          agent_id: a.agent_id,
+          hostname: a.hostname,
+          agent_type: a.agent_type,
+          jobs: 0,
+          queue: none,
+          runner: none,
+          runtime: none
+        }
+      end
 
-  def failed_phases(g), do: Enum.map_join(g.failed_phases, ", ", fn {p, n} -> "#{p} #{n}" end)
+    Enum.map(rows ++ idle, &Map.put(&1, :host, hosts[&1.agent_id]))
+  end
 
-  defp badge_class(:ok), do: "badge-success"
-  defp badge_class(:warn), do: "badge-warning"
-  defp badge_class(:bad), do: "badge-error"
-  defp badge_class(:idle), do: "badge-ghost"
+  defp default_dir("agent"), do: "asc"
+  defp default_dir(_), do: "desc"
 
-  defp step_title("create"), do: "clone the VM"
-  defp step_title("boot"), do: "start the VM until SSH answers"
+  @doc "The comparison rows by `sort`, rows with no value for it last whatever the direction."
+  def sorted(rows, sort, dir, pct) do
+    value = fn row ->
+      case sort do
+        "agent" -> String.downcase(row.hostname || row.agent_id)
+        "jobs" -> row.jobs
+        kind when kind in @resources -> HostMetrics.pct(row[:host], String.to_existing_atom(kind))
+        key -> row |> Map.fetch!(String.to_existing_atom(key)) |> Map.fetch!(pct)
+      end
+    end
 
-  defp step_title("install"),
-    do: "get the runner onto the VM, skipped when the image already has it"
+    {known, unknown} = Enum.split_with(rows, &(value.(&1) != nil))
+    Enum.sort_by(known, value, if(dir == "asc", do: :asc, else: :desc)) ++ unknown
+  end
 
-  defp step_title("setup"),
-    do: "the rest of getting the runner ready: SSH, clock sync, runner config"
+  @impl true
+  def handle_event("filter", params, socket) do
+    opts = [range: Summary.parse_range(params["range"]), provider: params["provider"] || ""]
+    {:noreply, push_patch(socket, to: page_path(socket.assigns, opts))}
+  end
 
-  defp step_title("job"), do: "the runner's run"
-  defp step_title("destroy"), do: "stop and delete the VM"
-  defp step_title(_), do: "reported by newer agents"
+  # the page's URL with `changes` over what it shows now, defaults left out
+  defp page_path(assigns, changes) do
+    now = [
+      range: assigns.range,
+      provider: assigns.provider,
+      pct: to_string(assigns.pct),
+      sort: assigns.sort,
+      dir: assigns.dir
+    ]
 
-  @doc "How an install source reads on the page, and its tooltip."
-  def install_source_view("hit"), do: {"Cache hit", "uploaded from the agent's copy"}
+    opts = for {key, v} <- now, do: {key, Keyword.get(changes, key, v)}
 
-  def install_source_view("filled"),
-    do: {"Filled cache", "uploaded from the agent's copy, after waiting for it to download"}
+    query =
+      Enum.reject(opts, fn {key, v} ->
+        v in [nil, ""] or {key, v} in [range: "7d", pct: "p50", sort: "jobs"] or
+          (key == :dir and v == default_dir(opts[:sort]))
+      end)
 
-  def install_source_view("fell_back"),
-    do:
-      {"Fell back", "the cache didn't work out so the VM downloaded it, the agent's log says why"}
+    ~p"/admin/metrics?#{query}"
+  end
 
-  def install_source_view("vm"), do: {"VM download", "the agent's cache is turned off"}
+  # a second click on the sorted column turns it around
+  defp sort_path(assigns, sort) do
+    dir =
+      cond do
+        assigns.sort != sort -> default_dir(sort)
+        assigns.dir == "asc" -> "desc"
+        true -> "asc"
+      end
 
-  def install_source_view("not_recorded"),
-    do: {"Not recorded", "from before agents reported this, or an older agent"}
+    page_path(assigns, sort: sort, dir: dir)
+  end
 
-  def install_source_view("image"), do: {"In image", "the image already has the runner"}
-  def install_source_view(other), do: {other, "reported by newer agents"}
+  # the agent page has the same ranges and percentiles, so the drill-in keeps them
+  defp agent_path(assigns, agent_id) do
+    query =
+      Enum.reject([range: assigns.range, pct: to_string(assigns.pct)], fn pair ->
+        pair in [range: "24h", pct: "p50"]
+      end)
 
-  ## components
+    ~p"/admin/agents/#{agent_id}?#{query}"
+  end
 
-  attr :status, :atom, required: true
-  attr :value, :string, required: true
+  attr :page, :map, required: true
+  attr :key, :string, required: true
+  attr :class, :any, default: nil
+  slot :inner_block, required: true
 
-  def success_badge(assigns) do
+  defp sort_head(assigns) do
     ~H"""
-    <span class={["badge badge-outline badge-sm", badge_class(@status)]}>{@value}</span>
+    <th
+      class={@class}
+      aria-sort={
+        cond do
+          @page.sort != @key -> "none"
+          @page.dir == "asc" -> "ascending"
+          true -> "descending"
+        end
+      }
+    >
+      <.link
+        patch={sort_path(@page, @key)}
+        id={"sort-#{@key}"}
+        class="inline-flex items-center gap-1 hover:text-white"
+      >
+        {render_slot(@inner_block)}
+        <.icon
+          :if={@page.sort == @key}
+          name={if @page.dir == "asc", do: "hero-chevron-up-micro", else: "hero-chevron-down-micro"}
+          class="size-4 text-primary"
+        />
+      </.link>
+    </th>
     """
   end
 
-  attr :s, :map, required: true
+  defp state_dot(:online), do: "bg-success"
+  defp state_dot(:paused), do: "bg-warning"
+  defp state_dot(:offline), do: "bg-error"
+  defp state_dot(_gone), do: "bg-secondary"
 
-  def stat(assigns) do
-    ~H"""
-    <span :if={@s.count == 0} class="opacity-60">-</span>
-    <span :if={@s.count > 0}>
-      {Summary.fmt_ms(@s.p50)}
-      <div class="text-xs opacity-60" title={"p95, from #{@s.count} runs"}>
-        p95 {Summary.fmt_ms(@s.p95)}
-      </div>
-    </span>
-    """
-  end
-
-  attr :s, :map, required: true
-
-  defp step_cell(assigns) do
-    assigns = assign(assigns, skipped: Summary.skipped_pct(assigns.s))
-
-    ~H"""
-    <span :if={@s.ran.count == 0 and is_nil(@skipped)} class="opacity-60">-</span>
-    <span :if={@s.ran.count > 0 or @skipped}>
-      <.stat s={@s.ran} />
-      <div :if={@skipped} class="text-xs opacity-60" title="runs that didn't need this step">
-        {round(@skipped)}% skipped
-      </div>
-    </span>
-    """
-  end
-
-  attr :id, :string, required: true
-  attr :groups, :list, required: true
-  attr :steps, :list, required: true
-  attr :first, :string, required: true
-  attr :link, :boolean, default: false
-
-  defp group_table(assigns) do
-    ~H"""
-    <div class="overflow-x-auto">
-      <table class="table table-sm" id={@id}>
-        <thead>
-          <tr>
-            <th>{@first}</th>
-            <th>Runs</th>
-            <th title="completed / (completed + failed, lost or no answer). Rejections and our own teardowns don't count">
-              Success
-            </th>
-            <th>Failures</th>
-            <th title="CreateRunner sent until the runner is up, by the coordinator's clock">
-              To runner up
-            </th>
-            <th title="agent answered the CreateRunner">Ack</th>
-            <th :for={s <- @steps} title={step_title(s)} class="capitalize">{s}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr :for={g <- @groups}>
-            <td>
-              <.link :if={@link} navigate={~p"/admin/agents/#{g.key}"} class="link">
-                {if g.label == "", do: g.key, else: g.label}
-              </.link>
-              <code :if={!@link}>{g.label}</code>
-              <div :if={g.detail != ""} class="text-xs opacity-60">{g.detail}</div>
-            </td>
-            <td class="whitespace-nowrap">
-              {g.runs}
-              <div :if={g.running > 0} class="text-xs opacity-60">{g.running} running</div>
-              <div :if={g.rejected > 0} class="text-xs opacity-60" title="agent was full">
-                {g.rejected} rejected
-              </div>
-              <div
-                :if={g.stopped > 0}
-                class="text-xs opacity-60"
-                title="idled, drained or pool runners we destroyed"
-              >
-                {g.stopped} stopped
-              </div>
-            </td>
-            <td>
-              <.success_badge status={success_status(g.success_pct)} value={pct(g.success_pct)} />
-            </td>
-            <td>
-              {g.failures}
-              <div :if={g.failed_phases != []} class="text-xs opacity-60">{failed_phases(g)}</div>
-            </td>
-            <td class="whitespace-nowrap"><.stat s={g.provision} /></td>
-            <td class="whitespace-nowrap"><.stat s={g.ack} /></td>
-            <td :for={s <- @steps} class="whitespace-nowrap">
-              <.step_cell s={Summary.step(g, s)} />
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    """
-  end
-
-  attr :g, :map, required: true
-
-  @doc "The agent page's Last 7 days card."
-  def performance_card(assigns) do
-    assigns =
-      assign(assigns,
-        install: Summary.step(assigns.g, "install"),
-        boot: Summary.step(assigns.g, "boot"),
-        job: Summary.step(assigns.g, "job")
-      )
-
-    ~H"""
-    <section class="card bg-base-200" id="performance">
-      <div class="card-body">
-        <h2 class="card-title">
-          Last 7 days
-          <.link navigate={~p"/admin/metrics"} class="link text-sm font-normal">all agents</.link>
-        </h2>
-        <p class="text-sm opacity-60">p50, with p95 below.</p>
-        <dl class="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-2 text-sm">
-          <dt class="opacity-60">Runners</dt>
-          <dd>{@g.runs}</dd>
-          <dt class="opacity-60">Success</dt>
-          <dd>
-            <.success_badge status={success_status(@g.success_pct)} value={pct(@g.success_pct)} />
-            <div :if={@g.failures > 0} class="text-xs opacity-60">
-              {@g.failures} failed{if @g.failed_phases != [], do: ": " <> failed_phases(@g)}
-            </div>
-          </dd>
-          <dt class="opacity-60">Time to runner</dt>
-          <dd><.stat s={@g.provision} /></dd>
-          <dt class="opacity-60">Boot</dt>
-          <dd><.stat s={@boot.ran} /></dd>
-          <dt class="opacity-60">Runner install</dt>
-          <dd>
-            <.stat s={@install.ran} />
-            <div :if={Summary.skipped_pct(@install)} class="text-xs opacity-60">
-              {round(Summary.skipped_pct(@install))}% skipped, already in the image
-            </div>
-          </dd>
-          <dt class="opacity-60">Job</dt>
-          <dd><.stat s={@job.ran} /></dd>
-        </dl>
-      </div>
-    </section>
-    """
-  end
+  # an agent that left the fleet still has runs in the history
+  defp state_title(nil), do: "No longer registered"
+  defp state_title(state), do: Fleet.state_label(state)
 
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:metrics}>
-      <.header>
-        Metrics
-        <:subtitle>Runner and job history, UTC.</:subtitle>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:metrics}
+    >
+      <.page_header>
+        Fleet metrics
         <:actions>
-          <div role="tablist" class="tabs tabs-box tabs-sm">
-            <.link
-              :for={r <- Summary.ranges()}
-              patch={~p"/admin/metrics?range=#{r}"}
-              role="tab"
-              class={["tab", r == @range && "tab-active"]}
-              aria-selected={to_string(r == @range)}
-            >
-              {r}
-            </.link>
-          </div>
+          <form id="metrics-filter" phx-change="filter" class="flex flex-wrap items-center gap-2.5">
+            <.pick
+              name="provider"
+              value={@provider}
+              label="Provider"
+              options={[{"", "All providers"} | Enum.map(@providers, &{&1, &1})]}
+            />
+            <.pick name="range" value={@range} label="Time range" options={Fleet.ranges()} />
+          </form>
         </:actions>
-      </.header>
+      </.page_header>
 
-      <p :if={@runs == []} class="opacity-60" id="metrics-empty">
-        No runners in the last {@range}. History starts from when this coordinator was deployed.
-      </p>
+      <.host_resources now={@host} series={@host_series}>
+        <:aside>
+          <span id="host-reporting">
+            {@host.reporting} agent{if @host.reporting != 1, do: "s"} reporting
+          </span>
+        </:aside>
+      </.host_resources>
 
-      <div :if={@runs != []} class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="card bg-base-200" id="stat-runs">
-          <div class="card-body p-4">
-            <div class="text-sm opacity-60">Runner attempts</div>
-            <div class="text-2xl font-semibold">{@all.runs}</div>
-            <div :if={@all.running > 0} class="text-xs opacity-60">{@all.running} still running</div>
-          </div>
+      <.performance
+        perf={@perf}
+        pct={to_string(@pct)}
+        pct_path={&page_path(assigns, pct: &1)}
+      />
+
+      <section id="comparison" class="grid gap-3.5">
+        <.section_header count={length(@compare)}>
+          Agent comparison
+          <:aside>
+            Resources now, {String.upcase(to_string(@pct))} over the {String.downcase(
+              Fleet.range_label(@range)
+            )}
+          </:aside>
+        </.section_header>
+        <div class="panel overflow-x-auto">
+          <.empty :if={@compare == []} id="comparison-empty" icon="hero-chart-bar">
+            No runs finished in this range.
+          </.empty>
+          <table :if={@compare != []} class="table min-w-[940px]" id="compare">
+            <thead>
+              <tr>
+                <.sort_head page={assigns} key="agent" class="sticky left-0 z-10">Agent</.sort_head>
+                <.sort_head page={assigns} key="cpu" class="text-right">CPU</.sort_head>
+                <.sort_head page={assigns} key="memory" class="text-right">Memory</.sort_head>
+                <.sort_head page={assigns} key="storage" class="text-right">Storage</.sort_head>
+                <.sort_head page={assigns} key="jobs" class="text-right">Finished runs</.sort_head>
+                <.sort_head page={assigns} key="queue" class="text-right">Queue wait</.sort_head>
+                <.sort_head page={assigns} key="runner" class="text-right">
+                  Time to runner
+                </.sort_head>
+                <.sort_head page={assigns} key="runtime" class="text-right">Runtime</.sort_head>
+              </tr>
+            </thead>
+            <tbody>
+              <tr :for={row <- @compare} id={"compare-#{row.agent_id}"}>
+                <td class="sticky left-0 z-10 !bg-base-100">
+                  <span class="flex items-center gap-2.5">
+                    <i
+                      class={["size-1.5 shrink-0 rounded-full", state_dot(@states[row.agent_id])]}
+                      title={state_title(@states[row.agent_id])}
+                    ></i>
+                    <.link
+                      navigate={agent_path(assigns, row.agent_id)}
+                      class="font-bold hover:text-primary"
+                    >
+                      {row.hostname || row.agent_id}
+                    </.link>
+                  </span>
+                </td>
+                <td
+                  :for={kind <- HostMetrics.kinds()}
+                  data-resource={kind}
+                  class={["text-right", nearly_full?(HostMetrics.pct(row.host, kind)) && "text-error"]}
+                >
+                  <code>{HostMetrics.fmt_pct(HostMetrics.pct(row.host, kind))}</code>
+                </td>
+                <td class="text-right"><code>{row.jobs}</code></td>
+                <td :for={key <- [:queue, :runner, :runtime]} data-metric={key} class="text-right">
+                  <code title={"from #{Map.fetch!(row, key).count} runs"}>
+                    {Summary.fmt_short(Map.fetch!(Map.fetch!(row, key), @pct))}
+                  </code>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <div
-          class="card bg-base-200"
+      </section>
+
+      <.section_header class="mt-2">
+        Runner provisioning
+        <:aside>Attempts by when they were requested</:aside>
+      </.section_header>
+
+      <section :if={@runs == []} class="panel">
+        <.empty id="metrics-empty" icon="hero-chart-bar">
+          No runners in the {String.downcase(Fleet.range_label(@range))}. History starts from when this coordinator was deployed.
+        </.empty>
+      </section>
+
+      <div :if={@runs != []} class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <.tile label="Runner attempts" id="stat-runs" class="!bg-base-100">
+          {@all.runs}
+          <:sub>
+            across {length(@agents)} agent{if length(@agents) != 1, do: "s"}<span :if={
+              @all.running > 0
+            }>, {@all.running} still running</span>
+          </:sub>
+        </.tile>
+        <.tile
+          label="Success rate"
           id="stat-success"
+          class="!bg-base-100"
           title="completed / (completed + failed, lost or no answer)"
         >
-          <div class="card-body p-4">
-            <div class="text-sm opacity-60">Success rate</div>
-            <div class="text-2xl font-semibold">{pct(@all.success_pct)}</div>
-            <div class="text-xs opacity-60">{@all.failures} failed</div>
-          </div>
-        </div>
-        <div
-          class="card bg-base-200"
+          {pct(@all.success_pct)}
+          <:sub>{@all.failures} failed</:sub>
+        </.tile>
+        <.tile
+          label="Time to runner up, p95"
           id="stat-provision"
+          class="!bg-base-100"
           title="CreateRunner sent until the runner is up"
         >
-          <div class="card-body p-4">
-            <div class="text-sm opacity-60">Time to runner, p95</div>
-            <div class="text-2xl font-semibold">{Summary.fmt_ms(@all.provision.p95)}</div>
-          </div>
-        </div>
-        <div
-          class="card bg-base-200"
+          {Summary.fmt_ms(@all.provision.p95)}
+          <:sub>p50 {Summary.fmt_ms(@all.provision.p50)}</:sub>
+        </.tile>
+        <.tile
+          label="Forge queue wait, p50"
           id="stat-wait"
+          class="!bg-base-100"
           title="queued on the forge until a runner took it"
         >
-          <div class="card-body p-4">
-            <div class="text-sm opacity-60">Queue wait, p50</div>
-            <div class="text-2xl font-semibold">{Summary.fmt_ms(@jobs.wait.p50)}</div>
-            <div :if={@jobs.wait.count == 0} class="text-xs opacity-60">
-              needs GitHub or Forgejo webhooks
-            </div>
-          </div>
-        </div>
+          {Summary.fmt_ms(@jobs.wait.p50)}
+          <:sub>
+            {if @jobs.wait.count == 0,
+              do: "needs GitHub or Forgejo webhooks",
+              else: "p95 " <> Summary.fmt_ms(@jobs.wait.p95)}
+          </:sub>
+        </.tile>
       </div>
 
       <div
         :if={@runs != [] or @jobs.jobs > 0}
-        id={"metrics-charts-#{@range}"}
+        id={"metrics-charts-#{@range}-#{@provider}"}
         phx-hook="MetricsCharts"
         phx-update="ignore"
         data-charts={@charts}
         class="grid gap-4 lg:grid-cols-2"
       >
-        <section :if={@runs != []} class="card bg-base-200 lg:col-span-2">
-          <div class="card-body">
-            <h2 class="card-title">Runner outcomes</h2>
-            <p class="text-sm opacity-60">Attempts by when they were requested</p>
-            <div class="relative h-64"><canvas data-chart="outcomes"></canvas></div>
-          </div>
+        <section :if={@runs != []} class="panel lg:col-span-2">
+          <.panel_header>
+            Runner outcomes
+            <:subtitle>Attempts by when they were requested, UTC</:subtitle>
+          </.panel_header>
+          <div class="relative h-64 px-[22px] pb-4"><canvas data-chart="outcomes"></canvas></div>
         </section>
-        <section :if={@runs != []} class="card bg-base-200">
-          <div class="card-body">
-            <h2 class="card-title">Time to runner, p95</h2>
-            <p class="text-sm opacity-60">CreateRunner sent until the runner is up, busiest agents</p>
-            <div class="relative h-64"><canvas data-chart="provision"></canvas></div>
-          </div>
+        <section :if={@runs != []} class="panel">
+          <.panel_header>
+            Time to runner up, p95
+            <:subtitle>CreateRunner sent until the runner is up, busiest agents</:subtitle>
+          </.panel_header>
+          <div class="relative h-64 px-[22px] pb-4"><canvas data-chart="provision"></canvas></div>
         </section>
-        <section :if={@runs != []} class="card bg-base-200">
-          <div class="card-body">
-            <h2 class="card-title">Steps to runner up, p50</h2>
-            <p class="text-sm opacity-60">
-              Reported by the agent, skipped steps count as 0. Older agents leave this blank
-            </p>
-            <div class="relative h-64"><canvas data-chart="phases"></canvas></div>
-          </div>
+        <section :if={@runs != []} class="panel">
+          <.panel_header>
+            Steps to runner up, p50
+            <:subtitle>
+              Reported by the agent; skipped steps count as 0. Older agents leave this blank
+            </:subtitle>
+          </.panel_header>
+          <div class="relative h-64 px-[22px] pb-4"><canvas data-chart="phases"></canvas></div>
         </section>
-        <section :if={@jobs.wait.count > 0} class="card bg-base-200 lg:col-span-2">
-          <div class="card-body">
-            <h2 class="card-title">Queue wait</h2>
-            <p class="text-sm opacity-60">Queued on the forge until a runner took it</p>
-            <div class="relative h-64"><canvas data-chart="wait"></canvas></div>
-          </div>
+        <section :if={@jobs.wait.count > 0} class="panel lg:col-span-2">
+          <.panel_header>
+            Forge queue wait
+            <:subtitle>Queued on the forge until a runner took it, UTC</:subtitle>
+          </.panel_header>
+          <div class="relative h-64 px-[22px] pb-4"><canvas data-chart="wait"></canvas></div>
         </section>
       </div>
 
-      <section :if={@runs != []} class="card bg-base-200">
-        <div class="card-body">
-          <h2 class="card-title">Agents</h2>
-          <p class="text-sm opacity-60">
-            p50, with p95 below. Step times come from the agent's clock
-          </p>
-          <.group_table id="agents" groups={@agents} steps={@steps} first="Agent" link />
-        </div>
+      <section :if={@runs != []} class="panel">
+        <.panel_header>
+          Provisioning by agent
+          <:subtitle>
+            p50, with p95 below. Step times come from the agent's clock. Select an agent to open it.
+          </:subtitle>
+        </.panel_header>
+        <.group_table id="agents" groups={@agents} steps={@steps} first="Agent" link />
       </section>
 
-      <section :if={@runs != []} class="card bg-base-200">
-        <div class="card-body">
-          <h2 class="card-title">Images</h2>
-          <p class="text-sm opacity-60">
-            Agents that don't report their image are grouped by the runner's labels
-          </p>
-          <.group_table id="images" groups={@images} steps={@steps} first="Image" />
-        </div>
-      </section>
-
-      <section :if={@installs != []} class="card bg-base-200">
-        <div class="card-body">
-          <h2 class="card-title">Runner installs</h2>
-          <p class="text-sm opacity-60">
-            Where each image's runner came from and how long getting it onto the VM took
-          </p>
-          <table class="table table-sm" id="installs">
-            <thead>
-              <tr>
-                <th>Image</th><th>Source</th><th>Runs</th><th>Install</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr :for={i <- @installs}>
-                <td><code>{i.image}</code></td>
-                <td title={elem(install_source_view(i.source), 1)}>
-                  {elem(install_source_view(i.source), 0)}
-                </td>
-                <td>{i.runs}</td>
-                <td class="whitespace-nowrap"><.stat s={i.install} /></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section :if={@jobs.jobs > 0} class="card bg-base-200" id="jobs">
-        <div class="card-body">
-          <h2 class="card-title">Jobs</h2>
-          <p class="text-sm opacity-60">
-            {@jobs.jobs} jobs, {if @jobs.mean_attempts,
-              do: :erlang.float_to_binary(@jobs.mean_attempts, decimals: 2),
-              else: "-"} runners each on average
-          </p>
-          <p :if={@jobs.wait.count == 0} class="text-sm opacity-60">
-            Queue wait needs the forge to say when a job starts, which only webhook mode does
-            (GitHub, or Forgejo 17+).
-          </p>
-          <table class="table table-sm">
-            <thead>
-              <tr>
-                <th>Where the wait went</th><th>p50</th><th>p95</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr :for={
-                {label, hint, s} <- [
-                  {"Forge to coordinator", "webhook delivery or the next poll", @jobs.to_coordinator},
-                  {"Waiting for an agent", "no capacity, and earlier failed runners", @jobs.dispatch},
-                  {"Runner starting", "clone, boot, install and setup", @jobs.provision},
-                  {"Runner taking the job", nil, @jobs.pickup}
+      <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+        <div class="grid gap-4">
+          <section :if={@runs != []} class="panel">
+            <.panel_header>
+              Images
+              <:subtitle>
+                Agents that don't report their image are grouped by the runner's labels
+              </:subtitle>
+            </.panel_header>
+            <.group_table id="images" groups={@images} first="Image" compact />
+          </section>
+          <section :if={@jobs.jobs > 0} class="panel" id="jobs">
+            <.panel_header>
+              Jobs
+              <:subtitle>
+                {@jobs.jobs} jobs, {if @jobs.mean_attempts,
+                  do: :erlang.float_to_binary(@jobs.mean_attempts, decimals: 2),
+                  else: "-"} runners each on average
+              </:subtitle>
+            </.panel_header>
+            <div class="space-y-3.5 px-[22px] pb-5">
+              <p :if={@jobs.wait.count == 0} class="text-secondary">
+                Queue wait needs the forge to say when a job starts, which only webhook mode does
+                (GitHub, or Forgejo 17+).
+              </p>
+              <div :for={
+                {label, hint, s, color} <- [
+                  {"Forge to coordinator", "webhook delivery or the next poll", @jobs.to_coordinator,
+                   "bg-info"},
+                  {"Waiting for an agent", "no capacity, and earlier failed runners", @jobs.dispatch,
+                   "bg-primary"},
+                  {"Runner starting", "clone, boot, install and setup", @jobs.provision,
+                   "bg-warning"},
+                  {"Runner taking the job", "the forge giving it the queued job", @jobs.pickup,
+                   "bg-success"}
                 ]
               }>
-                <td>
-                  {label}
-                  <div :if={hint} class="text-xs opacity-60">{hint}</div>
-                </td>
-                <td>{Summary.fmt_ms(s.p50)}</td>
-                <td>{Summary.fmt_ms(s.p95)}</td>
-              </tr>
-              <tr class="font-semibold">
-                <td>Total</td>
-                <td>{Summary.fmt_ms(@jobs.wait.p50)}</td>
-                <td>{Summary.fmt_ms(@jobs.wait.p95)}</td>
-              </tr>
-            </tbody>
-          </table>
-          <p class="text-xs opacity-60">
-            {@jobs.ran} ran, {@jobs.pending} pending, {@jobs.abandoned} abandoned, {@jobs.cancelled} cancelled, {@jobs.gone} taken elsewhere or gone
-          </p>
+                <div class="flex items-baseline justify-between gap-3">
+                  <span class="font-bold">{label}</span>
+                  <code class="whitespace-nowrap text-secondary">
+                    <span class="text-base-content">{Summary.fmt_ms(s.p50)}</span>
+                    · p95 {Summary.fmt_ms(s.p95)}
+                  </code>
+                </div>
+                <div class="text-[13px] text-secondary">{hint}</div>
+                <div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[#33373e]" aria-hidden="true">
+                  <div
+                    class={["h-full rounded-full", color]}
+                    style={"width: #{share(s, @jobs.wait)}%"}
+                  >
+                  </div>
+                </div>
+              </div>
+              <div class="flex items-baseline justify-between gap-3 border-t border-base-300 pt-3 font-bold">
+                <span>Total wait</span>
+                <code class="whitespace-nowrap">
+                  {Summary.fmt_ms(@jobs.wait.p50)} · p95 {Summary.fmt_ms(@jobs.wait.p95)}
+                </code>
+              </div>
+              <p class="text-[13px] text-secondary">
+                {@jobs.ran} ran, {@jobs.pending} pending, {@jobs.abandoned} abandoned, {@jobs.cancelled} cancelled, {@jobs.gone} taken elsewhere or gone
+              </p>
+            </div>
+          </section>
         </div>
-      </section>
+        <section :if={@installs != []} class="panel">
+          <.panel_header>
+            Runner installs
+            <:subtitle>
+              Where each image's runner came from and how long getting it onto the VM took
+            </:subtitle>
+          </.panel_header>
+          <div class="overflow-x-auto">
+            <table class="table" id="installs">
+              <thead>
+                <tr>
+                  <th>Image</th>
+                  <th>Source</th>
+                  <th>Runs</th>
+                  <th>Install</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr :for={i <- @installs}>
+                  <td><code class="break-all">{i.image}</code></td>
+                  <td title={elem(install_source_view(i.source), 1)}>
+                    <.pill tone={source_tone(i.source)}>
+                      {elem(install_source_view(i.source), 0)}
+                    </.pill>
+                  </td>
+                  <td><code>{i.runs}</code></td>
+                  <td class="whitespace-nowrap"><.stat s={i.install} /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </Layouts.admin>
     """
   end

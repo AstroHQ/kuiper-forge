@@ -12,14 +12,14 @@ mod tracker;
 pub use tracker::{Claim, Limit, LimitNames, Removal, ReserveError, Tracker, Usage, VmState};
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kuiper_agent_proto::{
-    AgentStatus, CommandResult, CommandResultPayload, CreateRunnerCommand, ImageInfo, ImageUpdate,
-    LabelSet, RunnerEventType, RunnerTimings, UpdateImagesCommand, UpdateImagesResult,
+    AgentStatus, CommandResult, CommandResultPayload, CreateRunnerCommand, HostMetrics, ImageInfo,
+    ImageUpdate, LabelSet, RunnerEventType, RunnerTimings, UpdateImagesCommand, UpdateImagesResult,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -31,6 +31,12 @@ use crate::labels::Capability;
 use crate::runner_cache::InstallSource;
 use crate::runtime::{self, EventSender};
 use crate::{AgentCertStore, AgentConfig, LogCapture};
+
+/// How often the host is sampled for `AgentStatus.host`.
+const HOST_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A backend that takes longer than this to read its host gets no sample this round.
+const HOST_SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A backend's error, shown to the coordinator as a string.
 pub type BackendError = Box<dyn std::error::Error + Send + Sync>;
@@ -126,6 +132,12 @@ pub trait VmBackend: Send + Sync + 'static {
     /// Look up whether `image`'s source has changed, without pulling it. The result shows in [`Self::images`].
     async fn check_image(&self, image: &str) -> BackendResult<()> {
         Err(format!("This agent can't check image '{image}' for updates").into())
+    }
+
+    /// What the CPU, memory and storage of the machine the VMs run on are doing. None when the backend can't
+    /// tell (right now, or ever). [`VmAgent`] asks on a timer and sets `sampled_at_ms`.
+    async fn host_metrics(&self) -> Option<HostMetrics> {
+        None
     }
 }
 
@@ -311,6 +323,8 @@ pub struct VmAgent<B: VmBackend> {
     keep_failed_vms: bool,
     /// An UpdateImages is running; another is rejected until it's done
     updating_images: Arc<AtomicBool>,
+    /// The last host sample, None when the last read gave nothing
+    host: Mutex<Option<HostMetrics>>,
 }
 
 impl<B: VmBackend> VmAgent<B> {
@@ -323,6 +337,7 @@ impl<B: VmBackend> VmAgent<B> {
             info,
             keep_failed_vms: false,
             updating_images: Arc::new(AtomicBool::new(false)),
+            host: Mutex::new(None),
         }
     }
 
@@ -345,6 +360,21 @@ impl<B: VmBackend> VmAgent<B> {
             }
         });
 
+        // before the first status, so the coordinator has the host's numbers from the start
+        self.sample_host().await;
+        let host_sampled = Arc::new(Notify::new());
+        let sampler = self.clone();
+        let sampled = host_sampled.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(HOST_SAMPLE_INTERVAL);
+            ticker.tick().await; // fires at once, and that sample is taken
+            loop {
+                ticker.tick().await;
+                sampler.sample_host().await;
+                sampled.notify_one();
+            }
+        });
+
         // live status: re-sent on every change, and on a timer by the runtime
         let (status_tx, status_rx) = tokio::sync::watch::channel(self.status().await);
         let bridge = self.clone();
@@ -352,15 +382,26 @@ impl<B: VmBackend> VmAgent<B> {
             let ours = bridge.tracker.changes();
             let backend = bridge.backend.changes();
             loop {
-                match &backend {
-                    Some(backend) => tokio::select! {
-                        () = ours.notified() => {}
-                        () = backend.notified() => {}
-                    },
-                    None => ours.notified().await,
-                }
-                if status_tx.send(bridge.status().await).is_err() {
-                    break;
+                let changed = tokio::select! {
+                    () = ours.notified() => true,
+                    () = notified(&backend) => true,
+                    () = host_sampled.notified() => false,
+                };
+                let status = bridge.status().await;
+                if changed {
+                    if status_tx.send(status).is_err() {
+                        break;
+                    }
+                } else {
+                    // a new host sample isn't worth a status of its own: it's swapped in without waking the
+                    // runtime, whose timer sends it soon enough
+                    status_tx.send_if_modified(|current| {
+                        *current = status;
+                        false
+                    });
+                    if status_tx.is_closed() {
+                        break;
+                    }
                 }
             }
         });
@@ -779,6 +820,20 @@ impl<B: VmBackend> VmAgent<B> {
         }
     }
 
+    /// Ask the backend for a host sample and keep it for [`Self::status`]. A read that fails or takes too long
+    /// drops the last sample, so an old one is never sent on as the host's current state.
+    async fn sample_host(&self) {
+        let sample = tokio::time::timeout(HOST_SAMPLE_TIMEOUT, self.backend.host_metrics())
+            .await
+            .ok()
+            .flatten()
+            .map(|sample| HostMetrics {
+                sampled_at_ms: chrono::Utc::now().timestamp_millis(),
+                ..sample
+            });
+        *self.host.lock().unwrap_or_else(PoisonError::into_inner) = sample;
+    }
+
     /// The agent's current status.
     pub async fn status(&self) -> AgentStatus {
         let external = self.backend.external_usage().await;
@@ -820,7 +875,20 @@ impl<B: VmBackend> VmAgent<B> {
             supports_image_updates: self.backend.supports_image_updates(),
             // this agent runs check_only commands as checks for any backend that updates images
             supports_image_checks: self.backend.supports_image_updates(),
+            host: self
+                .host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
+    }
+}
+
+/// Wait for `notify`, forever if there is none.
+async fn notified(notify: &Option<Arc<Notify>>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -992,6 +1060,8 @@ mod tests {
         updates: Semaphore,
         updated: std::sync::Mutex<Vec<String>>,
         checked: std::sync::Mutex<Vec<String>>,
+        /// What `host_metrics` answers
+        host: std::sync::Mutex<Option<HostMetrics>>,
     }
 
     impl ImageBackend {
@@ -1000,6 +1070,7 @@ mod tests {
                 updates: Semaphore::new(permits),
                 updated: std::sync::Mutex::new(Vec::new()),
                 checked: std::sync::Mutex::new(Vec::new()),
+                host: std::sync::Mutex::new(None),
             })
         }
     }
@@ -1074,6 +1145,10 @@ mod tests {
                 return Err("registry unreachable".into());
             }
             Ok(())
+        }
+
+        async fn host_metrics(&self) -> Option<HostMetrics> {
+            self.host.lock().unwrap().clone()
         }
     }
 
@@ -1274,6 +1349,31 @@ mod tests {
             "{}",
             result.error
         );
+    }
+
+    #[tokio::test]
+    async fn test_status_carries_the_last_host_sample() {
+        let backend = ImageBackend::new(0);
+        let agent = test_agent(backend.clone());
+        assert_eq!(agent.status().await.host, None);
+
+        *backend.host.lock().unwrap() = Some(HostMetrics {
+            cpu_cores: 8,
+            cpu_usage: Some(0.5),
+            ..Default::default()
+        });
+        agent.sample_host().await;
+        let host = agent.status().await.host.unwrap();
+        assert_eq!((host.cpu_cores, host.cpu_usage), (8, Some(0.5)));
+        assert!(host.sampled_at_ms > 0, "the agent stamps the sample");
+
+        // the same sample repeats until the next read
+        assert_eq!(agent.status().await.host.unwrap(), host);
+
+        // a read that gives nothing drops it: an old sample isn't the host's current state
+        *backend.host.lock().unwrap() = None;
+        agent.sample_host().await;
+        assert_eq!(agent.status().await.host, None);
     }
 
     #[tokio::test]

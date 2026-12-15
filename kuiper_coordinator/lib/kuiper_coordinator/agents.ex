@@ -11,6 +11,7 @@ defmodule KuiperCoordinator.Agents do
   @max_message_bytes 16 * 1024
   @max_target_bytes 256
   @revoked_retention_days 7
+  @fleet_logs_topic "agent_logs"
 
   def max_log_batch, do: @max_log_batch
 
@@ -172,23 +173,31 @@ defmodule KuiperCoordinator.Agents do
   def valid_agent?(_), do: false
 
   @doc """
-  Syncs what the agent reports (labels, max_vms, version) and nothing else, so a revoke that
-  lands at the same time isn't undone (A14). Writes only when something changed.
+  Syncs what the agent reports (labels, max_vms, version, and its hardware from `host`, a
+  `HostMetrics.view/1`) and nothing else, so a revoke that lands at the same time isn't undone
+  (A14). Hardware the agent doesn't name keeps its last value. Writes only when something
+  changed.
   """
-  def sync_metadata(agent_id, labels, max_vms, agent_version) do
+  def sync_metadata(agent_id, labels, max_vms, agent_version, host \\ nil) do
     version = if agent_version in [nil, ""], do: nil, else: agent_version
+    cpu_model = host && host.model
+    arch = host && host.arch
 
     {count, _} =
       from(a in Agent,
         where: a.agent_id == ^agent_id,
         where:
           a.labels != ^labels or a.max_vms != ^max_vms or
-            fragment("? IS DISTINCT FROM ?", a.agent_version, ^version),
+            fragment("? IS DISTINCT FROM ?", a.agent_version, ^version) or
+            fragment("? IS DISTINCT FROM COALESCE(?, ?)", a.cpu_model, ^cpu_model, a.cpu_model) or
+            fragment("? IS DISTINCT FROM COALESCE(?, ?)", a.arch, ^arch, a.arch),
         update: [
           set: [
             labels: ^labels,
             max_vms: ^max_vms,
             agent_version: ^version,
+            cpu_model: fragment("COALESCE(?, ?)", ^cpu_model, a.cpu_model),
+            arch: fragment("COALESCE(?, ?)", ^arch, a.arch),
             updated_at: ^DateTime.utc_now()
           ]
         ]
@@ -300,29 +309,55 @@ defmodule KuiperCoordinator.Agents do
     # one transaction, so a failed chunk leaves nothing behind, and (agent_id, ts, seq) is unique,
     # so a retried batch that did land adds nothing (D25);
     # a per-agent lock so concurrent uploads can't all pass the cap with the same cutoff
-    {:ok, :ok} =
+    {:ok, ids} =
       Repo.transaction(fn ->
         Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [agent_id])
 
-        rows
-        |> Enum.chunk_every(1_000)
-        |> Enum.each(
-          &Repo.insert_all(LogLine, &1,
-            on_conflict: :nothing,
-            conflict_target: [:agent_id, :ts, :seq]
-          )
-        )
+        ids =
+          rows
+          |> Enum.chunk_every(1_000)
+          |> Enum.flat_map(fn chunk ->
+            {_, stored} =
+              Repo.insert_all(LogLine, chunk,
+                on_conflict: :nothing,
+                conflict_target: [:agent_id, :ts, :seq],
+                returning: [:id]
+              )
+
+            Enum.map(stored, & &1.id)
+          end)
 
         cap_logs(agent_id)
-        :ok
+        ids
       end)
 
     # after the commit, so a live log page that hears this can read the new rows
     Phoenix.PubSub.broadcast(KuiperCoordinator.PubSub, logs_topic(agent_id), :new_logs)
+
+    if ids != [] do
+      {first, last} = Enum.min_max(ids)
+
+      Phoenix.PubSub.broadcast(
+        KuiperCoordinator.PubSub,
+        @fleet_logs_topic,
+        {:new_logs, first, last}
+      )
+    end
+
     :ok
   end
 
   defp logs_topic(agent_id), do: "agent_logs:" <> agent_id
+
+  @doc """
+  Subscribes the caller to `{:new_logs, first_id, last_id}` whenever any agent's batch is stored:
+  the row ids the batch is in.
+  """
+  def subscribe_fleet_logs,
+    do: Phoenix.PubSub.subscribe(KuiperCoordinator.PubSub, @fleet_logs_topic)
+
+  def unsubscribe_fleet_logs,
+    do: Phoenix.PubSub.unsubscribe(KuiperCoordinator.PubSub, @fleet_logs_topic)
 
   @doc "Sends `:new_logs` to the caller whenever a batch for `agent_id` is stored."
   def subscribe_logs(agent_id),
@@ -338,16 +373,26 @@ defmodule KuiperCoordinator.Agents do
 
   @doc """
   Lines stored after row `after_id` at `min_level` or more severe, in insertion order, at most
-  `limit` (the newest ones when there are more): what a live log page appends.
+  `limit` (the newest ones when there are more): what a live log page appends. `search` keeps
+  only lines whose message or target contains it.
   """
-  def logs_after(agent_id, min_level, after_id, limit) do
+  def logs_after(agent_id, min_level, after_id, limit, search \\ nil) do
     from(l in LogLine,
       where: l.agent_id == ^agent_id and l.level <= ^min_level and l.id > ^after_id,
       order_by: [desc: l.id],
       limit: ^limit
     )
+    |> search_logs(search)
     |> Repo.all()
     |> Enum.reverse()
+  end
+
+  defp search_logs(query, search) when search in [nil, ""], do: query
+
+  defp search_logs(query, search) do
+    # the text is matched as it is, so its own % and _ aren't wildcards
+    pattern = "%" <> String.replace(search, ~r/[\\%_]/, "\\\\\\0") <> "%"
+    where(query, [l], ilike(l.message, ^pattern) or ilike(l.target, ^pattern))
   end
 
   @doc """
@@ -433,9 +478,10 @@ defmodule KuiperCoordinator.Agents do
   @doc """
   An agent's log lines at `min_level` (1 = error .. 5 = trace) or more severe, newest first,
   older than the `before` cursor (`"<ts>_<seq>"`, as `log_cursor/1` gives; a bad one is ignored),
-  at most `limit` (agent_logs.rs recent).
+  at most `limit` (agent_logs.rs recent). `search` keeps only lines whose message or target
+  contains it, whatever the case.
   """
-  def recent_logs(agent_id, min_level, before, limit) do
+  def recent_logs(agent_id, min_level, before, limit, search \\ nil) do
     {ts, seq} = parse_log_cursor(before) || {nil, nil}
 
     from(l in LogLine,
@@ -446,8 +492,66 @@ defmodule KuiperCoordinator.Agents do
     |> then(fn q ->
       if ts, do: where(q, [l], l.ts < ^ts or (l.ts == ^ts and l.seq < ^seq)), else: q
     end)
+    |> search_logs(search)
     |> Repo.all()
   end
+
+  # how far back a fleet log page looks, in rows, so a filter that matches nothing stops scanning
+  @fleet_log_window 200_000
+
+  @doc """
+  Where the page after one that ended at `before_id` starts when it came back short: the bottom
+  of the rows it scanned. Nil when there is nothing below, or when `opts` names an agent (its
+  lines are all read).
+  """
+  def fleet_logs_below(before_id, opts \\ []) do
+    bottom = (before_id || last_fleet_log_id() + 1) - @fleet_log_window
+    first = Repo.one(from(l in LogLine, select: min(l.id)), log: false)
+    if is_nil(opts[:agent_id]) and first != nil and bottom > first, do: bottom
+  end
+
+  @doc """
+  Every agent's lines at `min_level` or more severe, newest stored first, at most `limit`, older
+  than row `before_id` when given. `opts`: `:agent_id` keeps one agent's lines, `:search` those
+  whose message or target contains the text.
+  """
+  def fleet_logs(min_level, before_id, limit, opts \\ []) do
+    top = before_id || last_fleet_log_id() + 1
+
+    from(l in LogLine,
+      where: l.level <= ^min_level and l.id < ^top,
+      order_by: [desc: l.id],
+      limit: ^limit
+    )
+    |> then(fn q ->
+      # one agent's lines are few and indexed, so a quiet agent's are found however old
+      if id = opts[:agent_id],
+        do: where(q, [l], l.agent_id == ^id),
+        else: where(q, [l], l.id >= ^(top - @fleet_log_window))
+    end)
+    |> search_logs(opts[:search])
+    |> Repo.all()
+  end
+
+  @doc """
+  The lines of rows `first_id` to `last_id` at `min_level` or more severe, in insertion order, at
+  most `limit` (the newest when there are more): one stored batch, for a live page. `opts` as
+  `fleet_logs/4`.
+  """
+  def fleet_logs_between(min_level, first_id, last_id, limit, opts \\ []) do
+    from(l in LogLine,
+      where: l.level <= ^min_level and l.id >= ^first_id and l.id <= ^last_id,
+      order_by: [desc: l.id],
+      limit: ^limit
+    )
+    |> then(fn q -> if id = opts[:agent_id], do: where(q, [l], l.agent_id == ^id), else: q end)
+    |> search_logs(opts[:search])
+    |> Repo.all()
+    |> Enum.reverse()
+  end
+
+  @doc "The newest stored log row's id across every agent, 0 when there are none."
+  def last_fleet_log_id, do: Repo.one(from(l in LogLine, select: max(l.id)), log: false) || 0
 
   def log_cursor(%LogLine{ts: ts, seq: seq}), do: "#{ts}_#{seq}"
 

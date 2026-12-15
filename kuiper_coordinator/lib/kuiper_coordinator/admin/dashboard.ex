@@ -11,7 +11,8 @@ defmodule KuiperCoordinator.Admin.Dashboard do
   """
 
   alias Cirunner.Agent.{AgentStatus, CapacityLimit, LabelSet}
-  alias KuiperCoordinator.{AgentRegistry, Agents, Jobs, Runners}
+  alias KuiperCoordinator.{AgentFailures, AgentRegistry, Agents, Jobs, RunHistory, Runners}
+  alias KuiperCoordinator.Admin.Fleet
 
   @total "total"
 
@@ -20,10 +21,14 @@ defmodule KuiperCoordinator.Admin.Dashboard do
     connected = Map.new(AgentRegistry.list(), &{&1.agent_id, &1})
     runners = Runners.list_runners()
     agents = Enum.map(Agents.list_agents(), &agent_summary(&1, connected, runners))
+    runs = RunHistory.runs_named(Enum.map(runners, & &1.runner_name))
+    day_ago = DateTime.add(now, -86_400)
 
     %{
       connected_agents: map_size(connected),
       active_runners: length(runners),
+      runners: runner_views(runners, runs, agents, now),
+      failures_24h: AgentFailures.count_since(day_ago),
       pending_jobs: pending_jobs(Jobs.list_pending(), runners, connected, agents, now),
       capacity: capacity_summary(agents),
       agents: agents,
@@ -51,10 +56,53 @@ defmodule KuiperCoordinator.Admin.Dashboard do
       revoked?: agent.revoked_at != nil,
       unavailable_at: agent.unavailable_at,
       version: agent.agent_version,
+      cpu_model: agent.cpu_model,
+      arch: agent.arch,
       # newest GitHub release when this agent is behind it (#75)
       update: KuiperCoordinator.AgentUpdates.check(agent.agent_type, agent.agent_version)
     }
   end
+
+  @doc """
+  Active runners as the pages list them: the runner row, its agent's hostname, and where it is in
+  its life with how long it's been there. `runs` are the history rows for these runners; the
+  phase comes from which of their times are set.
+  """
+  def runner_views(runners, runs, agents, now) do
+    runs = Map.new(runs, &{&1.runner_name, &1})
+    hosts = Map.new(agents, &{&1.agent_id, &1.hostname})
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    for r <- runners do
+      run = Map.get(runs, r.runner_name)
+      {phase, since_ms} = runner_phase(r, run)
+
+      %{
+        runner_name: r.runner_name,
+        vm_name: r.vm_name,
+        agent_id: r.agent_id,
+        hostname: Map.get(hosts, r.agent_id, r.agent_id),
+        repository: r.repository,
+        workflow_name: r.workflow_name,
+        job_name: r.job_name,
+        pool: r.pool,
+        job_key: r.job_key,
+        labels: r.labels,
+        image: run && run.image,
+        os: Fleet.guest_os(r.labels, run && run.image),
+        phase: phase,
+        elapsed: format_age(div(now_ms - since_ms, 1000))
+      }
+    end
+  end
+
+  # no history row: a runner from before the history was kept, so only "it exists" is known
+  defp runner_phase(r, nil), do: {:active, DateTime.to_unix(r.inserted_at, :millisecond)}
+  defp runner_phase(_r, %{job_started_at: at}) when is_integer(at), do: {:running_job, at}
+  defp runner_phase(%{job_key: nil}, %{started_at: at}) when is_integer(at), do: {:idle, at}
+  defp runner_phase(_r, %{started_at: at}) when is_integer(at), do: {:waiting_for_job, at}
+  defp runner_phase(_r, %{acked_at: at}) when is_integer(at), do: {:starting, at}
+  defp runner_phase(_r, %{requested_at: at}), do: {:requested, at}
 
   @doc """
   An agent's base labels and what each label set adds to them, so the base isn't repeated per
@@ -167,6 +215,8 @@ defmodule KuiperCoordinator.Admin.Dashboard do
 
       %{
         job_key: job.job_key,
+        os: Fleet.guest_os(job.job_labels),
+        queued_at: queued_at(job),
         assigned_agent: Map.get(job_agents, job.job_key),
         repository: job.repository,
         workflow_name: job.workflow_name,

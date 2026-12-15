@@ -426,6 +426,40 @@ impl ProxmoxVEAPI {
         }
     }
 
+    /// CPU and memory of the node. Needs Sys.Audit on `/nodes/{node}`.
+    pub async fn node_status(&self) -> Result<NodeStatus> {
+        let path = format!("nodes/{}/status", self.node());
+        let url = self.base_url.join(&path).unwrap();
+
+        let resp = self.request(Method::GET, url).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            let resp: NodeStatusResponse = resp.json().await?;
+            Ok(resp.data)
+        } else {
+            Err(Error::HttpError(status))
+        }
+    }
+
+    /// Size and usage of one of the node's storages. Needs Datastore.Audit or Datastore.AllocateSpace on it.
+    pub async fn storage_status(&self, storage: &str) -> Result<StorageStatus> {
+        let path = format!(
+            "nodes/{}/storage/{}/status",
+            self.node(),
+            urlencoding::encode(storage)
+        );
+        let url = self.base_url.join(&path).unwrap();
+
+        let resp = self.request(Method::GET, url).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            let resp: StorageStatusResponse = resp.json().await?;
+            Ok(resp.data)
+        } else {
+            Err(Error::HttpError(status))
+        }
+    }
+
     /// Get network interfaces from QEMU guest agent.
     pub async fn get_network_interfaces(&self, vmid: u32) -> Result<Vec<NetworkInterface>> {
         let path = format!(
@@ -676,6 +710,66 @@ pub struct VmStatus {
     pub name: Option<String>,
     #[serde(default)]
     pub vmid: Option<u32>,
+}
+
+/// Response for /nodes/{node}/status
+#[derive(Debug, Deserialize)]
+struct NodeStatusResponse {
+    data: NodeStatus,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NodeStatus {
+    /// Share of all cores that are busy, 0 to 1
+    #[serde(default)]
+    pub cpu: f64,
+    #[serde(default)]
+    pub cpuinfo: NodeCpuInfo,
+    #[serde(default)]
+    pub memory: NodeUsage,
+    /// Older Proxmox versions leave this out
+    #[serde(rename = "current-kernel", default)]
+    pub current_kernel: Option<NodeKernel>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NodeCpuInfo {
+    /// Logical cores
+    #[serde(default)]
+    pub cpus: u32,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Bytes
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NodeUsage {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub used: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NodeKernel {
+    /// The architecture as `uname -m` gives it
+    #[serde(default)]
+    pub machine: String,
+}
+
+/// Response for /nodes/{node}/storage/{storage}/status
+#[derive(Debug, Deserialize)]
+struct StorageStatusResponse {
+    data: StorageStatus,
+}
+
+/// Bytes
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StorageStatus {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub used: u64,
 }
 
 /// Response for network interfaces from QEMU guest agent

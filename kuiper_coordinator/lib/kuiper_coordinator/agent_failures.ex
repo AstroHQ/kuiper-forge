@@ -93,6 +93,19 @@ defmodule KuiperCoordinator.AgentFailures do
     |> Repo.all()
   end
 
+  @doc "The newest failure's id, nil when there are none."
+  def latest_id do
+    from(f in Failure, order_by: [desc: f.occurred_at], limit: 1, select: f.id)
+    |> Repo.one(log: false)
+  end
+
+  @doc "How many failures were recorded since `since`."
+  def count_since(%DateTime{} = since),
+    do: Repo.aggregate(from(f in Failure, where: f.occurred_at >= ^since), :count)
+
+  @doc "How many failures were recorded in the last 24 hours (the nav's Errors count)."
+  def count_last_day, do: count_since(DateTime.add(DateTime.utc_now(), -86_400))
+
   @doc "`{agent_id, kind, count}` for failures since `since`."
   def counts_since(%DateTime{} = since) do
     Repo.all(
@@ -100,6 +113,22 @@ defmodule KuiperCoordinator.AgentFailures do
         where: f.occurred_at >= ^since,
         group_by: [f.agent_id, f.kind],
         select: {f.agent_id, f.kind, count(f.id)}
+      )
+    )
+  end
+
+  @doc """
+  `{date, kind, count}` for failures on or after `since`'s UTC day. Only what's still kept
+  counts: each agent holds its newest #{@max_per_agent}.
+  """
+  def daily_counts(%Date{} = since) do
+    from = DateTime.new!(since, ~T[00:00:00], "Etc/UTC")
+
+    Repo.all(
+      from(f in Failure,
+        where: f.occurred_at >= ^from,
+        group_by: [fragment("(? AT TIME ZONE 'UTC')::date", f.occurred_at), f.kind],
+        select: {fragment("(? AT TIME ZONE 'UTC')::date", f.occurred_at), f.kind, count(f.id)}
       )
     )
   end

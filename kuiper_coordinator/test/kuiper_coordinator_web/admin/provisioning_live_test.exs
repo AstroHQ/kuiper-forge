@@ -100,7 +100,8 @@ defmodule KuiperCoordinatorWeb.Admin.ProvisioningLiveTest do
     assert [m] = Forges.list_label_mappings()
     assert m.labels == ["macos", "xcode-26"]
     assert m.runner_scope == "AstroHQ"
-    assert has_element?(view, "#mapping-#{m.id}", "macos, xcode-26")
+    assert has_element?(view, "#mapping-#{m.id} .badge", "macos")
+    assert has_element?(view, "#mapping-#{m.id} .badge", "xcode-26")
 
     view |> element("#mapping-#{m.id} button", "Edit") |> render_click()
     assert has_element?(view, "#mapping_labels[value='macos, xcode-26']")

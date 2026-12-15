@@ -109,7 +109,7 @@ defmodule KuiperCoordinatorWeb.Admin.ForgesLiveTest do
 
   test "the nav has Forges", %{conn: conn} do
     {:ok, view, _} = live(conn, ~p"/admin/dashboard")
-    assert has_element?(view, ~s|#admin-nav a[href="/admin/forges"]|, "Forges")
+    assert has_element?(view, ~s|#account-menu a[href="/admin/forges"]|, "Forges")
   end
 
   test "empty state links to both add flows", %{conn: conn} do

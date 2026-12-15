@@ -7,10 +7,11 @@ use crate::libvirt::{self, DomainSpec, Libvirt};
 use crate::ssh;
 use async_trait::async_trait;
 use kuiper_agent_lib::guest::{Guest, Job, RunnerVersions};
+use kuiper_agent_lib::host::LocalHost;
 use kuiper_agent_lib::labels::{self, Capability};
 use kuiper_agent_lib::runner_cache::RunnerCache;
 use kuiper_agent_lib::vm_agent::{BackendResult, JobContext, Limit, LimitNames, VmBackend};
-use kuiper_agent_proto::CreateRunnerCommand;
+use kuiper_agent_proto::{CreateRunnerCommand, HostMetrics};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
@@ -49,6 +50,8 @@ pub struct LibvirtBackend {
     /// By image path, as [`VmBackend::select_image`] gives it
     images: HashMap<String, ImageVm>,
     runner_cache: RunnerCache,
+    /// This machine, with the disk directory as the VM storage
+    host: LocalHost,
 }
 
 impl LibvirtBackend {
@@ -103,6 +106,7 @@ impl LibvirtBackend {
             ip_source: config.libvirt.ip_source,
             images,
             runner_cache,
+            host: LocalHost::new(&config.libvirt.disk_dir),
         })
     }
 
@@ -307,6 +311,10 @@ impl VmBackend for LibvirtBackend {
             Some(true) => Ok(self.libvirt.destroy(vm_id).await?),
             _ => Err(format!("No VM named '{vm_id}' on this agent").into()),
         }
+    }
+
+    async fn host_metrics(&self) -> Option<HostMetrics> {
+        self.host.sample().await
     }
 }
 

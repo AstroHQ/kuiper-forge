@@ -121,6 +121,26 @@ defmodule Cirunner.Agent.AgentStatus do
   field :images, 13, repeated: true, type: Cirunner.Agent.ImageInfo
   field :supports_image_updates, 14, type: :bool, json_name: "supportsImageUpdates"
   field :supports_image_checks, 15, type: :bool, json_name: "supportsImageChecks"
+  field :host, 16, type: Cirunner.Agent.HostMetrics
+end
+
+defmodule Cirunner.Agent.HostMetrics do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "cirunner.agent.HostMetrics",
+    protoc_gen_elixir_version: "0.17.1",
+    syntax: :proto3
+
+  field :sampled_at_ms, 1, type: :int64, json_name: "sampledAtMs"
+  field :cpu_cores, 2, type: :uint32, json_name: "cpuCores"
+  field :cpu_usage, 3, proto3_optional: true, type: :float, json_name: "cpuUsage"
+  field :memory_used_bytes, 4, type: :uint64, json_name: "memoryUsedBytes"
+  field :memory_total_bytes, 5, type: :uint64, json_name: "memoryTotalBytes"
+  field :storage_used_bytes, 6, type: :uint64, json_name: "storageUsedBytes"
+  field :storage_total_bytes, 7, type: :uint64, json_name: "storageTotalBytes"
+  field :cpu_model, 8, type: :string, json_name: "cpuModel"
+  field :arch, 9, type: :string
 end
 
 defmodule Cirunner.Agent.ImageInfo do

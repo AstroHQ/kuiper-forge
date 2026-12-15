@@ -55,12 +55,17 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLiveTest do
     {:ok, bob_session, _} = Admin.login("bob", "old", %{})
     {:ok, view, _} = live(conn, ~p"/admin/users")
 
+    # the fields appear once you ask for them
+    refute has_element?(view, "#password-bob")
+    view |> element("#set-password-bob") |> render_click()
+
     html =
       view
       |> form("#password-bob", pw: %{password: "new", confirm: "new"})
       |> render_submit()
 
     assert html =~ "Password set for bob"
+    refute has_element?(view, "#password-bob")
     assert Admin.session_user(bob_session) == nil
     assert {:ok, _, _} = Admin.login("bob", "new", %{})
   end
@@ -68,6 +73,7 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLiveTest do
   test "setting your own password keeps your session, ends your others", %{conn: conn} do
     {:ok, other, _} = Admin.login("alice", "correct horse", %{})
     {:ok, view, _} = live(conn, ~p"/admin/users")
+    view |> element("#set-password-alice") |> render_click()
 
     html =
       view
@@ -82,10 +88,14 @@ defmodule KuiperCoordinatorWeb.Admin.UsersLiveTest do
 
   test "password mismatch leaves it unchanged", %{conn: conn} do
     {:ok, view, _} = live(conn, ~p"/admin/users")
+    view |> element("#set-password-alice") |> render_click()
 
     assert view
            |> form("#password-alice", pw: %{password: "a", confirm: "b"})
            |> render_submit() =~ "Passwords don&#39;t match"
+
+    # the fields stay open for another try
+    assert has_element?(view, "#password-alice")
 
     assert {:ok, _, _} = Admin.login("alice", "correct horse", %{})
   end

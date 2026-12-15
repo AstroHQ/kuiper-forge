@@ -17,7 +17,14 @@ defmodule KuiperCoordinator.RunHistory.Summary do
   # Agents drawn in the per-agent charts, the busiest first.
   @max_chart_agents 8
 
-  @ranges [{"24h", @day}, {"7d", 7 * @day}, {"30d", 30 * @day}, {"90d", 90 * @day}]
+  @ranges [
+    {"1h", @hour},
+    {"6h", 6 * @hour},
+    {"24h", @day},
+    {"7d", 7 * @day},
+    {"30d", 30 * @day},
+    {"90d", 90 * @day}
+  ]
 
   @step_order ~w(create boot install setup job destroy)
   @after_start ~w(job destroy)
@@ -39,7 +46,9 @@ defmodule KuiperCoordinator.RunHistory.Summary do
 
   def range_ms(range), do: @ranges |> List.keyfind(range, 0) |> elem(1)
 
-  @doc "Hourly buckets for the last day, daily past that."
+  @doc "Buckets of minutes inside a day, hourly for the last day, daily past that."
+  def bucket_ms("1h"), do: div(@hour, 12)
+  def bucket_ms("6h"), do: div(@hour, 2)
   def bucket_ms("24h"), do: @hour
   def bucket_ms(_), do: @day
 
@@ -296,7 +305,7 @@ defmodule KuiperCoordinator.RunHistory.Summary do
   defp bucket_label(start, size) do
     t = DateTime.from_unix!(start, :millisecond)
     date = "#{Enum.at(@month_abbr, t.month - 1)} #{pad(t.day)}"
-    if size < @day, do: "#{date} #{pad(t.hour)}:00", else: date
+    if size < @day, do: "#{date} #{pad(t.hour)}:#{pad(t.minute)}", else: date
   end
 
   defp pad(n), do: n |> Integer.to_string() |> String.pad_leading(2, "0")
@@ -383,6 +392,117 @@ defmodule KuiperCoordinator.RunHistory.Summary do
           end
       }
     }
+  end
+
+  ## the fleet pages' timings
+
+  # points per timing chart, whatever the range
+  @perf_buckets 24
+
+  @perf_metrics [
+    {:queue, "Queue wait", "Job seen to runner requested"},
+    {:runner, "Time to runner", "Job seen to runner online"},
+    {:runtime, "Job runtime", "Job start to completion"}
+  ]
+
+  def perf_metrics, do: @perf_metrics
+
+  defp finished?(r),
+    do: r.finished_at != nil and (r.outcome == "completed" or failure?(r.outcome))
+
+  # queue wait and time to runner start at the job's first sighting, so a retry carries the time
+  # its failed attempts took. A runner with no job (fixed capacity) has neither.
+  defp perf_sample(r, jobs) do
+    job = r.job_key && Map.get(jobs, r.job_key)
+
+    %{
+      queue: job && span(job.seen_at, r.requested_at),
+      runner: job && span(job.seen_at, r.started_at),
+      runtime: job_runtime(r, job)
+    }
+  end
+
+  # the forge's own start and completion when it sent both. the runner's times are the fallback: they end
+  # after the VM is destroyed, and a forgejo runner has no job start
+  defp job_runtime(r, %{started_at: from, completed_at: to} = job)
+       when is_integer(from) and is_integer(to) do
+    if ran_job?(r, job), do: span(from, to), else: span(r.job_started_at, r.finished_at)
+  end
+
+  defp job_runtime(r, _job), do: span(r.job_started_at, r.finished_at)
+
+  # a retried job has several runners, only one ran it
+  defp ran_job?(r, %{runner_name: name}) when is_binary(name), do: r.runner_name == name
+  defp ran_job?(r, _job), do: r.outcome == "completed"
+
+  @doc """
+  Queue wait, time to runner and job runtime over the runs that finished (completed or failed)
+  since `since`, by when they finished: the totals and one p50/p95 point per bucket, in millis,
+  nil where nothing finished. `jobs` maps job keys to their `JobRun`.
+  """
+  def performance(runs, jobs, since, now) do
+    size = max(div(now - since, @perf_buckets), 1)
+    runs = Enum.filter(runs, &(finished?(&1) and &1.finished_at >= since))
+
+    samples =
+      for r <- runs do
+        {min(div(r.finished_at - since, size), @perf_buckets - 1), perf_sample(r, jobs)}
+      end
+
+    %{
+      finished: length(runs),
+      starts: for(i <- 0..(@perf_buckets - 1), do: since + i * size),
+      bucket_ms: size,
+      metrics:
+        for {key, label, about} <- @perf_metrics do
+          values = fn pairs -> for {_, s} <- pairs, v = s[key], v != nil, do: v end
+          by_bucket = Enum.group_by(samples, &elem(&1, 0))
+          stats = for i <- 0..(@perf_buckets - 1), do: stat(values.(Map.get(by_bucket, i, [])))
+
+          %{
+            key: key,
+            label: label,
+            about: about,
+            total: stat(values.(samples)),
+            p50: Enum.map(stats, & &1.p50),
+            p95: Enum.map(stats, & &1.p95)
+          }
+        end
+    }
+  end
+
+  @doc "The same timings per agent, for the comparison table. Agents in no order."
+  def performance_by_agent(runs, jobs, since) do
+    runs
+    |> Enum.filter(&(finished?(&1) and &1.finished_at >= since))
+    |> Enum.group_by(& &1.agent_id)
+    |> Enum.map(fn {agent_id, [first | _] = runs} ->
+      samples = Enum.map(runs, &perf_sample(&1, jobs))
+      values = fn key -> for s <- samples, v = s[key], v != nil, do: v end
+
+      %{
+        agent_id: agent_id,
+        hostname: first.hostname,
+        agent_type: first.agent_type,
+        jobs: length(runs),
+        queue: stat(values.(:queue)),
+        runner: stat(values.(:runner)),
+        runtime: stat(values.(:runtime))
+      }
+    end)
+  end
+
+  @doc "Durations as the fleet pages write them: `8s`, `1m 11s`, `2h 5m`, and a dash for none."
+  def fmt_short(nil), do: "—"
+  def fmt_short(ms) when ms < 1_000, do: "#{ms}ms"
+  def fmt_short(ms) when ms < 60_000, do: "#{round(ms / 1000)}s"
+
+  def fmt_short(ms) do
+    s = round(ms / 1000)
+
+    if s < 3600,
+      do: "#{div(s, 60)}m #{rem(s, 60)}s",
+      else: "#{div(s, 3600)}h #{rem(div(s, 60), 60)}m"
   end
 
   ## formatting

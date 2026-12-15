@@ -1,6 +1,6 @@
-// Charts for the admin metrics page (Rust templates/admin/metrics.html). The LiveView puts the
-// series in data-charts (an escaped attribute, so hostnames can't break out of it); the element
-// is phx-update="ignore" with the range in its id, so a range change remounts it and the charts are rebuilt here.
+// Charts for the admin metrics and errors pages. The LiveView puts the series in data-charts (an
+// escaped attribute, so hostnames can't break out of it); the element is phx-update="ignore", and
+// the metrics page puts the range in its id, so a range change remounts it and the charts are rebuilt here.
 import Chart from "../vendor/chart.umd.min.js"
 
 // Chart.js parses colors for hover shades and doesn't know oklch, so theme colors go through a
@@ -16,11 +16,11 @@ const rgb = value => {
 const cssVar = (el, name, fallback) =>
   rgb(getComputedStyle(el).getPropertyValue(name).trim() || fallback)
 
-const SERIES = {
-  light: ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"],
-  dark: ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"],
-}
-const STATUS = {good: "#0ca30c", warning: "#fab219", critical: "#d03b3b"}
+// the forge theme's chart colors (assets/css/forge.css has the rest of the palette)
+const SERIES = ["#ff8953", "#84b9ff", "#63d6b0", "#f6ba60", "#c792ea", "#ff7eb6", "#a2a9b5", "#ff8179"]
+const STEPS_SERIES = ["#84b9ff", "#ff8953", "#63d6b0", "#f6ba60", "#c792ea", "#a2a9b5"]
+const STATUS = {good: "#61d6a0", warning: "#f6ba60", critical: "#ff8179"}
+const KINDS = {runner_failed: "#ff8179", runner_lost: "#f6ba60", command_failed: "#c792ea", command_rejected: "#88bcfa"}
 
 const dur = s => {
   if (s == null) return "-"
@@ -49,19 +49,22 @@ const durSteps = {
 }
 
 function build(el, data) {
-  const dark = window.matchMedia("(prefers-color-scheme: dark)").matches ||
-    document.documentElement.dataset.theme === "dark"
-  const series = SERIES[dark ? "dark" : "light"]
-  const surface = cssVar(el, "--color-base-200", "#f2f2f2")
-  const text = rgb(getComputedStyle(el).color)
-  const grid = cssVar(el, "--color-base-300", "#e5e5e5")
+  const series = SERIES
+  const surface = cssVar(el, "--color-base-100", "#151c23")
+  const text = cssVar(el, "--color-secondary", "#9aafbe")
+  const grid = "rgba(43, 53, 62, 0.7)"
 
-  Chart.defaults.font.family = getComputedStyle(document.body).fontFamily
+  Chart.defaults.font.family = getComputedStyle(el).fontFamily
+  Chart.defaults.font.size = 11
   Chart.defaults.color = text
   Chart.defaults.borderColor = grid
 
-  const legend = {position: "bottom", labels: {boxWidth: 12, boxHeight: 12}}
-  const lineLegend = {position: "bottom", labels: {boxWidth: 16, boxHeight: 2}}
+  // the charts are rebuilt on every data change, so an entry animation would replay each time
+  Chart.defaults.animation = false
+
+  const legend = {position: "bottom", labels: {boxWidth: 9, boxHeight: 9, useBorderRadius: true, borderRadius: 2}}
+  const topLegend = {...legend, position: "top", align: "end"}
+  const lineLegend = {position: "bottom", align: "start", labels: {boxWidth: 12, boxHeight: 2}}
   const axis = {grid: {color: grid, drawTicks: false}, border: {display: false}, ticks: {padding: 6}}
   const timeAxis = {...axis, grid: {display: false}, ticks: {...axis.ticks, maxRotation: 0, autoSkipPadding: 16}}
   const durAxis = {...axis, ...durSteps, beginAtZero: true, ticks: {...axis.ticks, callback: durTick}}
@@ -78,7 +81,8 @@ function build(el, data) {
   if (outcomes) {
     const bar = (label, values, color) => ({
       label, data: values, backgroundColor: color, hoverBackgroundColor: color,
-      borderColor: surface, borderWidth: {top: 2}, borderSkipped: "bottom", maxBarThickness: 32,
+      borderColor: surface, borderWidth: {top: 1}, borderSkipped: "bottom", borderRadius: 1,
+      categoryPercentage: 0.96, barPercentage: 1,
     })
     charts.push(new Chart(outcomes, {
       type: "bar",
@@ -92,8 +96,30 @@ function build(el, data) {
         ],
       },
       options: {
-        maintainAspectRatio: false, interaction: crosshair, plugins: {legend},
+        maintainAspectRatio: false, interaction: crosshair, plugins: {legend: topLegend},
         scales: {x: {...timeAxis, stacked: true}, y: {...axis, stacked: true, beginAtZero: true, ticks: {...axis.ticks, precision: 0}}},
+      },
+    }))
+  }
+
+  const errors = canvas("errors")
+  if (errors) {
+    charts.push(new Chart(errors, {
+      type: "bar",
+      data: {
+        labels: data.errors.buckets,
+        datasets: data.errors.series.map(s => ({
+          label: s.label, data: s.data, backgroundColor: KINDS[s.kind] || "#9fb4c7",
+          hoverBackgroundColor: KINDS[s.kind] || "#9fb4c7",
+          borderColor: surface, borderWidth: {top: 1}, borderSkipped: "bottom", borderRadius: 1,
+        })),
+      },
+      options: {
+        maintainAspectRatio: false, interaction: crosshair, plugins: {legend: {...legend, align: "start"}},
+        scales: {
+          x: {...timeAxis, stacked: true},
+          y: {...axis, stacked: true, beginAtZero: true, ticks: {...axis.ticks, precision: 0}},
+        },
       },
     }))
   }
@@ -117,7 +143,7 @@ function build(el, data) {
     })
     charts.push(new Chart(phases, {
       type: "bar",
-      data: {labels: data.phases.agents, datasets: data.phases.steps.map((s, i) => step(s.label, s.data, series[i % series.length]))},
+      data: {labels: data.phases.agents, datasets: data.phases.steps.map((s, i) => step(s.label, s.data, STEPS_SERIES[i % STEPS_SERIES.length]))},
       options: {
         indexAxis: "y", maintainAspectRatio: false,
         plugins: {legend, tooltip: {callbacks: {label: c => ` ${dur(c.parsed.x)}  ${c.dataset.label}`}}},
@@ -130,7 +156,7 @@ function build(el, data) {
   if (wait) {
     charts.push(new Chart(wait, {
       type: "line",
-      data: {labels: data.buckets, datasets: [line("p50", data.wait_p50, series[0]), line("p95", data.wait_p95, series[1])]},
+      data: {labels: data.buckets, datasets: [line("p50", data.wait_p50, series[2]), line("p95", data.wait_p95, series[0])]},
       options: {maintainAspectRatio: false, interaction: crosshair, plugins: {legend: lineLegend, tooltip: durTooltip}, scales: {x: timeAxis, y: durAxis}},
     }))
   }
@@ -138,18 +164,14 @@ function build(el, data) {
 }
 
 export const MetricsCharts = {
-  mounted() {
-    this.media = window.matchMedia("(prefers-color-scheme: dark)")
-    this.rebuild = () => setTimeout(() => this.render())
-    this.media.addEventListener("change", this.rebuild)
-    this.render()
-  },
+  mounted() { this.render() },
+  // data-* attributes still change under phx-update="ignore"
+  updated() { this.render() },
   render() {
+    if (this.el.dataset.charts === this.drawn) return
+    this.drawn = this.el.dataset.charts;
     (this.charts || []).forEach(c => c.destroy())
-    this.charts = build(this.el, JSON.parse(this.el.dataset.charts))
+    this.charts = build(this.el, JSON.parse(this.drawn))
   },
-  destroyed() {
-    this.media.removeEventListener("change", this.rebuild);
-    (this.charts || []).forEach(c => c.destroy())
-  },
+  destroyed() { (this.charts || []).forEach(c => c.destroy()) },
 }

@@ -1,16 +1,19 @@
-<main class="min-h-screen flex items-center justify-center px-4">
-  <div class="card w-full max-w-sm bg-base-100 shadow-xl">
-    <div class="card-body">
-      <h1 class="card-title text-2xl">Kuiper Forge</h1>
-      <p class="text-sm opacity-70">
+<main class="forge flex min-h-screen items-center justify-center px-4" data-theme="forge">
+  <div class="panel w-full max-w-sm">
+    <div class="space-y-3 p-6">
+      <div class="flex items-center gap-3">
+        <img src={~p"/images/kuiper/logo.png"} alt="" width="48" height="48" />
+        <h1 class="!text-2xl">Kuiper Forge</h1>
+      </div>
+      <p class="text-secondary">
         Create the first admin account. This page is open only until an account exists.
       </p>
 
-      <div :if={@error} role="alert" class="alert alert-error text-sm" id="setup-error">
+      <div :if={@error} role="alert" class="alert alert-error" id="setup-error">
         {@error}
       </div>
 
-      <.form for={@form} action={~p"/admin/setup"} id="setup-form" class="space-y-2">
+      <.form for={@form} action={~p"/admin/setup"} id="setup-form" class="space-y-1">
         <.input
           field={@form[:username]}
           type="text"

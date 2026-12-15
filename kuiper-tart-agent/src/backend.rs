@@ -14,12 +14,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kuiper_agent_lib::guest::Job;
+use kuiper_agent_lib::host::LocalHost;
 use kuiper_agent_lib::labels::{self, Capability};
 use kuiper_agent_lib::runner_cache::RunnerCache;
 use kuiper_agent_lib::vm_agent::{
     BackendResult, ImageUpdateOutcome, JobContext, Limit, LimitNames, Usage, VmBackend,
 };
-use kuiper_agent_proto::{CreateRunnerCommand, ImageInfo};
+use kuiper_agent_proto::{CreateRunnerCommand, HostMetrics, ImageInfo};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::{Notify, RwLock};
@@ -124,6 +125,8 @@ pub struct TartBackend {
     ours: RwLock<HashSet<String>>,
     /// Coordinator-driven image updates, which clones coordinate with
     images: ImageUpdater,
+    /// This Mac, with tart's home as the VM storage
+    host: LocalHost,
 }
 
 impl TartBackend {
@@ -161,6 +164,7 @@ impl TartBackend {
             image_os: RwLock::new(HashMap::new()),
             ours: RwLock::new(HashSet::new()),
             images,
+            host: LocalHost::new(crate::registry::tart_home().unwrap_or_else(|| "/".into())),
         }
     }
 
@@ -569,6 +573,10 @@ impl VmBackend for TartBackend {
     /// Look up whether the image's source has a new digest; status shows it.
     async fn check_image(&self, image: &str) -> BackendResult<()> {
         Ok(self.images.check(image).await?)
+    }
+
+    async fn host_metrics(&self) -> Option<HostMetrics> {
+        self.host.sample().await
     }
 }
 

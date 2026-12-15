@@ -110,6 +110,27 @@ message AgentStatus {
     // The agent honors UpdateImagesCommand.check_only (looks up digests, pulls nothing). False from agents that
     // predate it, which would run a check as a full update, so the coordinator never sends them a check
     bool supports_image_checks = 15;
+    // What the host's CPU, memory and storage are doing, as last sampled. The same sample repeats in every status
+    // until the agent takes the next one; HostMetrics.sampled_at_ms tells them apart. Unset from older agents, and
+    // while the agent can't read its host
+    HostMetrics host = 16;
+}
+
+// One sample of the machine the VMs run on. For proxmox that is the node, which need not be where the agent runs
+message HostMetrics {
+    int64 sampled_at_ms = 1;        // Unix millis on the agent. Identifies the sample, the coordinator times it itself
+    uint32 cpu_cores = 2;           // logical cores, 0 if unknown
+    // Share of all cores that were busy since the previous sample, 0 to 1. Unset when the agent couldn't measure it
+    optional float cpu_usage = 3;
+    // Memory in use and installed. Memory the OS can take back at once (file cache) doesn't count as used. Both 0 if
+    // unknown
+    uint64 memory_used_bytes = 4;
+    uint64 memory_total_bytes = 5;
+    // The volume the VM disks are on (tart's home, libvirt's disk_dir, proxmox's clone storage). Both 0 if unknown
+    uint64 storage_used_bytes = 6;
+    uint64 storage_total_bytes = 7;
+    string cpu_model = 8;           // "Apple M2 Ultra", empty if unknown
+    string arch = 9;                // "arm64" or "x86_64", empty if unknown
 }
 
 // One image an agent creates runners from

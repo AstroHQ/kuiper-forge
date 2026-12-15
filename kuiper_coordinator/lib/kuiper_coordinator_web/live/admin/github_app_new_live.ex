@@ -90,16 +90,26 @@ defmodule KuiperCoordinatorWeb.Admin.GitHubAppNewLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:forges}>
-      <.header>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:forges}
+    >
+      <.page_header crumb="Add GitHub forge" back={{"Forges", ~p"/admin/forges"}}>
         Add GitHub forge
         <:subtitle>
           Creates a GitHub App from a manifest. GitHub hands back its ID, private key and
           webhook secret, and you then install it on the repos or org it should serve.
         </:subtitle>
-      </.header>
+      </.page_header>
 
-      <.form for={@form} id="github-app-form" phx-submit="create" class="max-w-xl space-y-2">
+      <.form
+        for={@form}
+        id="github-app-form"
+        phx-submit="create"
+        class="panel max-w-2xl space-y-1 p-5"
+      >
         <.input field={@form[:name]} label="App name" />
         <.input field={@form[:org]} label="Organization (blank for your own account)" />
         <.input
@@ -111,7 +121,10 @@ defmodule KuiperCoordinatorWeb.Admin.GitHubAppNewLive do
           type="checkbox"
           label="Webhook mode (workflow_job events); off to poll for jobs instead"
         />
-        <.button class="btn btn-primary">Create GitHub App</.button>
+        <div class="flex gap-2 pt-2">
+          <.button class="btn btn-primary">Create GitHub App</.button>
+          <.link navigate={~p"/admin/forges"} class="btn">Cancel</.link>
+        </div>
       </.form>
 
       <form
@@ -122,7 +135,7 @@ defmodule KuiperCoordinatorWeb.Admin.GitHubAppNewLive do
         phx-trigger-action
       >
         <input type="hidden" name="manifest" value={@post.manifest} />
-        <p class="text-sm">Sending you to GitHub…</p>
+        <p class="text-secondary">Sending you to GitHub…</p>
       </form>
     </Layouts.admin>
     """

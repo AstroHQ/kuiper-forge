@@ -49,8 +49,14 @@ defmodule KuiperCoordinatorWeb.Router do
       live "/dashboard", Admin.DashboardLive
       live "/users", Admin.UsersLive
       live "/api-tokens", Admin.ApiTokensLive
-      live "/agents/:agent_id", Admin.AgentLive
+      live "/agents", Admin.AgentsLive
+      live "/agents/:agent_id", Admin.AgentLive, :overview
+      live "/agents/:agent_id/runners", Admin.AgentLive, :runners
+      live "/agents/:agent_id/images", Admin.AgentLive, :images
       live "/agents/:agent_id/logs", Admin.AgentLogsLive
+      live "/jobs", Admin.JobsLive
+      live "/images", Admin.ImagesLive
+      live "/logs", Admin.LogsLive
       live "/errors", Admin.ErrorsLive
       live "/metrics", Admin.MetricsLive
       live "/forges", Admin.ForgesLive

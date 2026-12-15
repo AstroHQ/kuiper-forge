@@ -6,11 +6,12 @@ use crate::error::{Error, Result};
 use crate::ssh;
 use async_trait::async_trait;
 use kuiper_agent_lib::guest::{Guest, Job, RunnerVersions};
+use kuiper_agent_lib::host::arch_name;
 use kuiper_agent_lib::labels::{self, Capability};
 use kuiper_agent_lib::runner_cache::RunnerCache;
 use kuiper_agent_lib::vm_agent::{BackendResult, JobContext, Limit, LimitNames, VmBackend};
-use kuiper_agent_proto::CreateRunnerCommand;
-use kuiper_proxmox_api::ProxmoxVEAPI;
+use kuiper_agent_proto::{CreateRunnerCommand, HostMetrics};
+use kuiper_proxmox_api::{NodeStatus, ProxmoxVEAPI, StorageStatus};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -267,6 +268,54 @@ impl VmBackend for ProxmoxBackend {
     async fn destroy(&self, vmid: &u32, name: &str) -> BackendResult<()> {
         Ok(self.stop_and_delete(*vmid, name).await?)
     }
+
+    /// The node's numbers from its API, since the agent can run on another machine. CPU and memory need
+    /// Sys.Audit on the node, which the agent's token may not have. Storage is `vm.storage`, unknown when that's
+    /// empty and clones stay on the template's storage.
+    async fn host_metrics(&self) -> Option<HostMetrics> {
+        let node = match self.proxmox.node_status().await {
+            Ok(node) => Some(node),
+            Err(e) => {
+                debug!("No node status for host metrics: {}", e);
+                None
+            }
+        };
+        let storage = match self.vm_config.storage.as_str() {
+            "" => None,
+            name => match self.proxmox.storage_status(name).await {
+                Ok(storage) => Some(storage),
+                Err(e) => {
+                    debug!("No status of storage {} for host metrics: {}", name, e);
+                    None
+                }
+            },
+        };
+        host_sample(node, storage)
+    }
+}
+
+/// A host sample from what the node's API gave. None when it gave nothing.
+fn host_sample(node: Option<NodeStatus>, storage: Option<StorageStatus>) -> Option<HostMetrics> {
+    if node.is_none() && storage.is_none() {
+        return None;
+    }
+    let cpu_usage = node.as_ref().map(|n| (n.cpu as f32).clamp(0.0, 1.0));
+    let node = node.unwrap_or_default();
+    let storage = storage.unwrap_or_default();
+    Some(HostMetrics {
+        sampled_at_ms: 0,
+        cpu_cores: node.cpuinfo.cpus,
+        cpu_usage,
+        memory_used_bytes: node.memory.used,
+        memory_total_bytes: node.memory.total,
+        storage_used_bytes: storage.used,
+        storage_total_bytes: storage.total,
+        cpu_model: node.cpuinfo.model.trim().to_string(),
+        arch: node
+            .current_kernel
+            .map(|kernel| arch_name(&kernel.machine))
+            .unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -326,5 +375,61 @@ mod tests {
     async fn test_create_rejects_bad_template() {
         let backend = backend("template_vmid = 9000\nstorage = \"local\"");
         assert!(backend.create("runner", "not-a-vmid").await.is_err());
+    }
+
+    /// `data` of /nodes/{node}/status from Proxmox VE 8, cut down to a few of the fields around the ones read.
+    const NODE_STATUS: &str = r#"{
+        "cpu": 0.0423,
+        "cpuinfo": {"cpus": 32, "cores": 16, "sockets": 1, "model": "AMD Ryzen 9 7950X 16-Core Processor", "mhz": "4500.000"},
+        "memory": {"total": 134217728000, "used": 53687091200, "free": 80530636800},
+        "rootfs": {"total": 100000000000, "used": 20000000000, "avail": 80000000000, "free": 80000000000},
+        "current-kernel": {"machine": "x86_64", "release": "6.8.12-4-pve", "sysname": "Linux"},
+        "loadavg": ["0.52", "0.61", "0.58"],
+        "uptime": 1234567
+    }"#;
+
+    #[test]
+    fn test_host_sample_from_node_and_storage() {
+        let node: NodeStatus = serde_json::from_str(NODE_STATUS).unwrap();
+        let storage: StorageStatus = serde_json::from_str(
+            r#"{"total": 2000000000000, "used": 500000000000, "avail": 1500000000000, "type": "lvmthin", "active": 1}"#,
+        )
+        .unwrap();
+
+        let sample = host_sample(Some(node), Some(storage)).unwrap();
+        assert_eq!(sample.cpu_cores, 32);
+        assert_eq!(sample.cpu_usage, Some(0.0423));
+        assert_eq!(sample.memory_used_bytes, 53687091200);
+        assert_eq!(sample.memory_total_bytes, 134217728000);
+        assert_eq!(sample.storage_used_bytes, 500000000000);
+        assert_eq!(sample.storage_total_bytes, 2000000000000);
+        assert_eq!(sample.cpu_model, "AMD Ryzen 9 7950X 16-Core Processor");
+        assert_eq!(sample.arch, "x86_64");
+    }
+
+    #[test]
+    fn test_host_sample_with_only_part_of_it_readable() {
+        // a token without Sys.Audit: storage only, and CPU stays unknown, not 0
+        let storage = StorageStatus {
+            total: 100,
+            used: 40,
+        };
+        let sample = host_sample(None, Some(storage)).unwrap();
+        assert_eq!(sample.cpu_usage, None);
+        assert_eq!(sample.cpu_cores, 0);
+        assert_eq!(sample.memory_total_bytes, 0);
+        assert_eq!(
+            (sample.storage_used_bytes, sample.storage_total_bytes),
+            (40, 100)
+        );
+
+        // an older node without current-kernel
+        let node: NodeStatus = serde_json::from_str(r#"{"cpu": 0.5}"#).unwrap();
+        let sample = host_sample(Some(node), None).unwrap();
+        assert_eq!(sample.cpu_usage, Some(0.5));
+        assert_eq!(sample.arch, "");
+        assert_eq!(sample.storage_total_bytes, 0);
+
+        assert_eq!(host_sample(None, None), None);
     }
 }

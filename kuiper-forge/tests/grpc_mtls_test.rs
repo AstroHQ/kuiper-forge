@@ -197,9 +197,13 @@ impl TestFixture {
         }
 
         Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
         )
     }
 
@@ -326,6 +330,7 @@ async fn test_agent_service_requires_mtls_grpc_only_mode() {
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await
@@ -413,6 +418,7 @@ async fn test_agent_service_requires_mtls_webhook_mode() {
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await
@@ -786,6 +792,7 @@ async fn connect_with_version(
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await

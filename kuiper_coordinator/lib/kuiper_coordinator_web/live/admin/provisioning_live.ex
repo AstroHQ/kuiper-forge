@@ -131,30 +131,36 @@ defmodule KuiperCoordinatorWeb.Admin.ProvisioningLive do
     end
   end
 
+  # a form nobody submitted yet has no action, and its errors stay hidden
+  defp field_errors(%{source: %{action: nil}}, _field), do: []
+
   defp field_errors(form, field),
     do: Enum.map(Keyword.get_values(form.source.errors, field), &translate_error/1)
 
   @impl true
   def render(assigns) do
     ~H"""
-    <Layouts.admin flash={@flash} current_admin={@current_admin} active={:forges}>
-      <.header>
+    <Layouts.admin
+      flash={@flash}
+      current_admin={@current_admin}
+      failures_24h={@failures_24h}
+      active={:forges}
+    >
+      <.page_header crumb="Provisioning" back={{"Forges", ~p"/admin/forges"}}>
         Provisioning
         <:subtitle>
           What every forge shares; a forge's mode is set on the forge itself. Saving restarts
           the fleet with the new settings; runners and queued jobs carry over.
         </:subtitle>
-        <:actions>
-          <.link navigate={~p"/admin/forges"} class="btn btn-sm">Forges</.link>
-        </:actions>
-      </.header>
+      </.page_header>
 
       <.form
         for={@settings_form}
         id="settings-form"
         phx-submit="save_settings"
-        class="max-w-xl space-y-2 mb-8"
+        class="panel max-w-2xl space-y-1 p-5"
       >
+        <h2 class="mb-2">Settings</h2>
         <.input
           field={@settings_form[:idle_runner_timeout_s]}
           type="number"
@@ -176,49 +182,69 @@ defmodule KuiperCoordinatorWeb.Admin.ProvisioningLive do
           field={@settings_form[:webhook_path]}
           label="Webhook path (every forge in webhook mode delivers here)"
         />
-        <.button class="btn btn-primary">Save settings</.button>
+        <div class="pt-2"><.button class="btn btn-primary">Save settings</.button></div>
       </.form>
 
-      <h2 class="text-lg font-semibold mb-2">Label mappings</h2>
-      <p class="opacity-70 mb-2">
-        Jobs carrying all of a mapping's labels get runners in its scope and group. The lowest
-        position that matches wins.
-      </p>
-      <table :if={@mappings != []} class="table table-sm mb-4" id="mappings">
-        <thead>
-          <tr>
-            <th>Pos</th><th>Labels</th><th>Scope</th><th>Group</th><th>Forge</th><th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr :for={m <- @mappings} id={"mapping-#{m.id}"}>
-            <td>{m.position}</td>
-            <td>{Enum.join(m.labels, ", ")}</td>
-            <td>{m.runner_scope}</td>
-            <td>{m.runner_group}</td>
-            <td>{m.forge || "any"}</td>
-            <td class="text-right">
-              <button class="btn btn-xs" phx-click="edit_mapping" phx-value-id={m.id}>Edit</button>
-              <button
-                class="btn btn-xs btn-error"
-                phx-click="delete_mapping"
-                phx-value-id={m.id}
-                data-confirm="Remove this label mapping?"
-              >
-                Remove
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <section class="panel overflow-hidden">
+        <.panel_header count={@mappings != [] && length(@mappings)}>
+          Label mappings
+          <:subtitle>
+            Jobs carrying all of a mapping's labels get runners in its scope and group. The lowest
+            position that matches wins.
+          </:subtitle>
+        </.panel_header>
+        <.empty :if={@mappings == []} id="mappings-empty">No label mappings.</.empty>
+        <div :if={@mappings != []} class="overflow-x-auto">
+          <table class="table" id="mappings">
+            <thead>
+              <tr>
+                <th>Pos</th>
+                <th>Labels</th>
+                <th>Scope</th>
+                <th>Group</th>
+                <th>Forge</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr :for={m <- @mappings} id={"mapping-#{m.id}"}>
+                <td><code>{m.position}</code></td>
+                <td>
+                  <div class="flex flex-wrap gap-1">
+                    <code :for={l <- m.labels} class="badge badge-neutral">{l}</code>
+                  </div>
+                </td>
+                <td>{m.runner_scope}</td>
+                <td>{m.runner_group}</td>
+                <td class={is_nil(m.forge) && "text-secondary"}>{m.forge || "any"}</td>
+                <td>
+                  <div class="flex flex-wrap gap-2">
+                    <button class="btn btn-sm" phx-click="edit_mapping" phx-value-id={m.id}>
+                      Edit
+                    </button>
+                    <button
+                      class="btn btn-sm btn-error"
+                      phx-click="delete_mapping"
+                      phx-value-id={m.id}
+                      data-confirm="Remove this label mapping?"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <.form
         for={@mapping_form}
         id="mapping-form"
         phx-submit="save_mapping"
-        class="max-w-xl space-y-2"
+        class="panel max-w-2xl space-y-1 p-5"
       >
-        <h3 class="font-semibold">{if @mapping.id, do: "Edit mapping", else: "Add mapping"}</h3>
+        <h2 class="mb-2">{if @mapping.id, do: "Edit mapping", else: "Add mapping"}</h2>
         <.input
           name="mapping[labels]"
           id="mapping_labels"
@@ -236,7 +262,7 @@ defmodule KuiperCoordinatorWeb.Admin.ProvisioningLive do
           options={@forge_names}
         />
         <.input field={@mapping_form[:position]} type="number" label="Position" />
-        <div class="flex gap-2">
+        <div class="flex gap-2 pt-2">
           <.button class="btn btn-primary">
             {if @mapping.id, do: "Save mapping", else: "Add mapping"}
           </.button>

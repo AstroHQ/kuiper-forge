@@ -1,8 +1,8 @@
 defmodule KuiperCoordinatorWeb.Admin.DashboardLiveTest do
   @moduledoc """
-  The admin dashboard page (parity UI2/UI3/#40): counts, a connected agent's capacity and labels,
-  pending jobs with their status, creating a registration token shows a kfr1_ bundle that
-  decodes to the token and URL, deleting a token, and the availability switch.
+  The fleet overview (parity UI2/UI3/#40): counts, capacity by the fleet rule, an agent's slot
+  tiles, the queue with why each job waits, the job drawer, the agent filters and the chart
+  range in the URL, and pausing an agent from its menu.
   """
   use KuiperCoordinatorWeb.ConnCase, async: false
   @moduletag :capture_log
@@ -64,11 +64,8 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLiveTest do
     on_exit(fn -> send(pid, :stop) end)
   end
 
-  test "shows counts, capacity, labels and pending job status", %{conn: conn} do
-    agent!("agent_mac", %{agent_version: "0.9.1"})
-    agent!("agent_off")
-
-    connect!("agent_mac", %AgentStatus{
+  defp mac_status do
+    %AgentStatus{
       labels: ["self-hosted", "macos"],
       label_sets: [
         %LabelSet{labels: ["self-hosted", "macos"], is_default: true},
@@ -79,159 +76,205 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLiveTest do
         %CapacityLimit{name: "total", max: 5, external: 1, active: 1},
         %CapacityLimit{name: "macos", max: 2, external: 0, active: 1}
       ]
-    })
+    }
+  end
 
+  defp queue!(key, labels) do
     {:ok, :inserted} =
       Jobs.add_pending(%{
-        job_key: "github:77",
+        job_key: key,
         forge: "github",
-        job_labels: ["self-hosted", "linux"],
-        agent_labels: ["self-hosted", "linux"],
+        job_labels: labels,
+        agent_labels: labels,
         runner_scope: {:org, "astro"},
         repository: "astro/app",
         workflow_name: "CI",
         job_name: "test",
         queued_at: DateTime.add(DateTime.utc_now(), -90, :second)
       })
+  end
+
+  defp runner!(name, agent_id, labels) do
+    {:ok, _} =
+      KuiperCoordinator.Runners.add_runner(%{
+        runner_name: name,
+        vm_name: name,
+        agent_id: agent_id,
+        runner_scope: {:org, "astro"},
+        forge: "github",
+        job_key: "github:#{name}",
+        job_name: "build",
+        repository: "astro/app",
+        labels: labels
+      })
+  end
+
+  test "shows counts, capacity, slot tiles and the queue reason", %{conn: conn} do
+    agent!("agent_mac", %{agent_version: "0.9.1"})
+    agent!("agent_off")
+    connect!("agent_mac", mac_status())
+    queue!("github:77", ["self-hosted", "linux"])
 
     {:ok, view, _html} = live(conn, ~p"/admin/dashboard")
 
-    assert view |> element("#stat-connected") |> render() =~ ">1<"
-    assert view |> element("#stat-registered") |> render() =~ ">2<"
-    assert view |> element("#stat-pending") |> render() =~ ">1<"
-    cap = view |> element("#stat-capacity") |> render()
-    assert cap =~ "2" and cap =~ "/ 5"
+    assert has_element?(view, "#stat-connected", "1")
+    assert has_element?(view, "#stat-registered", "2")
+    assert has_element?(view, "#stat-pending", "1")
+    # two VMs in use, three slots free on the agent that takes work; the offline one adds none
+    assert view |> element("#stat-capacity") |> render() =~ ~r|>2</strong>\s*/ 5|
+    assert view |> element("#stat-macos") |> render() =~ ~r|>1</strong>\s*/ 2|
 
     mac = view |> element("#agent-agent_mac") |> render()
-    assert mac =~ "Online" and mac =~ "0.9.1" and mac =~ "2/5" and mac =~ "(1 external)"
-    assert mac =~ "macOS 1/2" and mac =~ "sequoia"
-    assert view |> element("#agent-agent_off") |> render() =~ "Offline"
+    assert mac =~ "Online" and mac =~ "/ 5 VMs" and mac =~ "/ 2 macOS"
+    assert has_element?(view, "#agent-agent_mac[data-usable=true]")
+    # one VM the coordinator didn't start, then the free slots
+    assert view
+           |> render()
+           |> LazyHTML.from_document()
+           |> LazyHTML.query("#agent-agent_mac .slot-free")
+           |> Enum.count() == 3
 
-    job = view |> element("#job-github\\:77") |> render()
-    assert job =~ "CI / </span>test" and job =~ "astro/app" and job =~ "No matching agent"
+    assert has_element?(view, "#agent-agent_mac .slot[title*='didn']")
+
+    assert has_element?(view, "#agent-agent_off", "Offline")
+    assert has_element?(view, "#agent-agent_off[data-usable=false]")
+
+    assert has_element?(view, "#job-github\\:77", "app")
+    assert has_element?(view, "#job-github\\:77", "test")
+    assert has_element?(view, "#job-github\\:77 [data-reason]", "No Linux agent")
+    assert has_element?(view, ~s|#admin-nav a[aria-current="page"]|, "Overview")
   end
 
-  test "an unreadable CA shows the reason inside the modal and keeps the page alive", %{
-    conn: conn
-  } do
-    old = Application.get_env(:kuiper_coordinator, :agent_grpc)
-
-    missing =
-      Path.join(System.tmp_dir!(), "kc-no-ca-#{System.unique_integer([:positive])}/ca.crt")
-
-    Application.put_env(:kuiper_coordinator, :agent_grpc,
-      ca_cert: missing,
-      server_trust_mode: "ca"
-    )
-
-    on_exit(fn -> Application.put_env(:kuiper_coordinator, :agent_grpc, old || []) end)
+  test "a filled tile opens its job in the drawer, the card opens the agent", %{conn: conn} do
+    agent!("agent_a")
+    connect!("agent_a", %AgentStatus{labels: ["self-hosted", "linux"], max_vms: 2})
+    runner!("r-1", "agent_a", ["self-hosted", "linux"])
 
     {:ok, view, _} = live(conn, ~p"/admin/dashboard")
-    view |> element("#register-agent") |> render_click()
+    refute has_element?(view, "#job-drawer")
 
-    error = view |> element("#register-modal #register-error") |> render()
-    assert error =~ "Couldn&#39;t build the registration bundle"
-    assert error =~ "cannot read server CA certificate"
-    refute has_element?(view, "#register-modal #register-token")
-    assert Process.alive?(view.pid)
-    assert render(view) =~ "No pending tokens"
-    assert Agents.list_registration_tokens() == []
+    # three separate targets on one card: the agent, the job, the menu
+    assert has_element?(view, ~s|#agent-agent_a a[href="/admin/agents/agent_a"]|, "agent_a.local")
+    assert has_element?(view, "#agent-agent_a a.slot[data-os=linux][aria-label*='build']")
+    assert has_element?(view, "#agent-agent_a #agent-menu-agent_a #available-agent_a")
 
-    view |> element("#register-close") |> render_click()
-    refute has_element?(view, "#register-modal")
+    view |> element("#agent-agent_a a.slot") |> render_click()
+    assert_patch(view, ~p"/admin/dashboard?#{[job: "github:r-1"]}")
+    # the runner has no history row here, so the job is unknown: said, not invented
+    assert has_element?(view, "#job-drawer[role=dialog] #job-drawer-missing")
+
+    view |> element("#job-drawer-close") |> render_click()
+    assert_patch(view, ~p"/admin/dashboard")
+    refute has_element?(view, "#job-drawer")
   end
 
-  test "Register agent opens a modal with just the kfr1_ bundle to copy", %{conn: conn} do
-    {ca_cert, ca_key} = KuiperCoordinator.AgentGrpcCase.fixture_ca()
-    KuiperCoordinator.CA.install!(ca_cert, ca_key)
-    {:ok, view, html} = live(conn, ~p"/admin/dashboard")
-    assert html =~ "No pending tokens"
-    refute has_element?(view, "#register-modal")
+  test "a queued job's drawer says why it waits, and is a link of its own", %{conn: conn} do
+    agent!("agent_mac")
+    connect!("agent_mac", mac_status())
+    queue!("github:77", ["self-hosted", "windows", "arm64"])
 
-    view |> element("#register-agent") |> render_click()
-    assert has_element?(view, "#register-modal.modal.modal-open")
-    assert has_element?(view, "#register-modal", "Copy it now; it won't be shown again")
-    # keyboard users land in the dialog and Tab stays there
-    assert has_element?(view, "#register-modal #register-box.modal-box[phx-mounted]")
-    assert has_element?(view, "#register-box #register-box-start[tabindex]")
+    {:ok, view, _} = live(conn, ~p"/admin/dashboard?#{[job: "github:77"]}")
+    assert has_element?(view, "#job-drawer-status", "Queued")
+    assert has_element?(view, "#job-drawer-reason", "No Windows arm64 agent")
+    assert has_element?(view, "#job-drawer-facts", "Awaiting assignment")
+    assert has_element?(view, "#job-drawer-events", "Seen by the coordinator")
 
-    shown = view |> element("#register-modal #register-token") |> render()
-
-    # the bundle alone is what Copy takes: no command around it, no agent assumed
-    [_, bundle] = Regex.run(~r/>\s*(kfr1_[A-Za-z0-9_-]+)\s*</, shown)
-
-    # wraps inside the modal instead of squeezing into a column or running off the edge
-    assert shown =~ ~r/class="[^"]*break-all/
-    assert shown =~ ~r/class="[^"]*whitespace-pre-wrap/
-    assert has_element?(view, "#register-copy[phx-hook][data-copy-target='#register-token']")
-
-    # every kind of agent gets an example, with a placeholder where the token goes
-    examples = view |> element("#register-examples") |> render()
-
-    for agent <- ~w(tart proxmox libvirt) do
-      assert examples =~ "kuiper-#{agent}-agent register &lt;token&gt;"
-    end
-
-    refute examples =~ bundle
-    # the hook owns the label, so a refresh patch can't undo "Copied"
-    assert has_element?(view, "#register-copy #register-copy-label[phx-update='ignore']", "Copy")
-
-    [%{token: token, created_by: "alice"}] = Agents.list_registration_tokens()
-
-    json =
-      bundle
-      |> String.trim_leading("kfr1_")
-      |> Base.url_decode64!(padding: false)
-      |> Jason.decode!()
-
-    assert json["t"] == token
-    assert json["u"] == "https://ci.example:9543"
-    assert json["m"] == "ca"
-
-    # the bundle lives only in the modal, not on the page behind it
-    refute view |> element("#registration") |> render() =~ bundle
+    view |> element("#job-drawer") |> render_keydown(%{"key" => "Escape"})
+    assert_patch(view, ~p"/admin/dashboard")
   end
 
-  test "closing the modal drops the bundle; the token stays pending until deleted", %{conn: conn} do
-    {ca_cert, ca_key} = KuiperCoordinator.AgentGrpcCase.fixture_ca()
-    KuiperCoordinator.CA.install!(ca_cert, ca_key)
+  test "pausing an agent from its menu keeps its VMs and drops its free slots", %{conn: conn} do
+    agent!("agent_a")
+    connect!("agent_a", %AgentStatus{labels: ["linux"], max_vms: 2})
+    runner!("r-1", "agent_a", ["linux"])
     {:ok, view, _} = live(conn, ~p"/admin/dashboard")
+    assert view |> element("#stat-capacity") |> render() =~ ~r|>1</strong>\s*/ 2|
 
-    view |> element("#register-agent") |> render_click()
-    shown = view |> element("#register-token") |> render()
-    [_, bundle] = Regex.run(~r/(kfr1_[A-Za-z0-9_-]+)/, shown)
+    view |> element("#available-agent_a") |> render_click()
+    assert Agents.get_agent("agent_a").unavailable_at
+    assert has_element?(view, "#agent-agent_a[data-state=paused]", "Paused")
+    assert has_element?(view, "#agent-agent_a a.slot")
+    assert view |> element("#stat-capacity") |> render() =~ ~r|>1</strong>\s*/ 1|
+    # paused isn't offline
+    assert has_element?(view, "#stat-connected", "1")
 
-    html = view |> element("#register-close") |> render_click()
-    refute has_element?(view, "#register-modal")
-    refute html =~ bundle
-    assert :sys.get_state(view.pid).socket.assigns.new_bundle == nil
-
-    [%{token: token}] = Agents.list_registration_tokens()
-    handle = Agents.token_handle(token)
-    assert has_element?(view, "#token-#{handle}")
-
-    # reopening makes a fresh token; the old bundle never comes back
-    view |> element("#register-agent") |> render_click()
-    refute view |> element("#register-token") |> render() =~ bundle
-
-    view |> element("#register-modal") |> render_keydown(%{"key" => "Escape"})
-    refute has_element?(view, "#register-modal")
-
-    view |> element("#token-#{handle} button") |> render_click()
-    refute has_element?(view, "#token-#{handle}")
+    view |> element("#available-agent_a") |> render_click()
+    refute Agents.get_agent("agent_a").unavailable_at
+    assert view |> element("#stat-capacity") |> render() =~ ~r|>1</strong>\s*/ 2|
   end
 
-  test "the availability switch marks an agent unavailable and back", %{conn: conn} do
+  test "provider, state, layout and range are in the URL", %{conn: conn} do
+    agent!("agent_mac")
+    agent!("agent_pve", %{agent_type: "proxmox", hostname: "pve"})
+    connect!("agent_mac", mac_status())
+
+    {:ok, view, _} = live(conn, ~p"/admin/dashboard")
+    assert has_element?(view, "#agent-agent_mac")
+    assert has_element?(view, "#agent-agent_pve")
+    assert has_element?(view, "#agents[data-view=cards]")
+
+    view |> form("#agent-filter", %{"provider" => "proxmox"}) |> render_change()
+    assert_patch(view, ~p"/admin/dashboard?provider=proxmox")
+    assert has_element?(view, "#agent-agent_pve")
+    refute has_element?(view, "#agent-agent_mac")
+    # the totals still count every agent
+    assert has_element?(view, "#stat-registered", "2")
+
+    view |> form("#agent-filter", %{"provider" => "", "state" => "online"}) |> render_change()
+    assert_patch(view, ~p"/admin/dashboard?state=online")
+    assert has_element?(view, "#agent-agent_mac")
+    refute has_element?(view, "#agent-agent_pve")
+
+    view |> element("#agent-view a", "List") |> render_click()
+    assert_patch(view, ~p"/admin/dashboard?#{[state: "online", view: "list"]}")
+    assert has_element?(view, "#agents[data-view=list]")
+
+    view |> form("#activity-range", %{"range" => "6h"}) |> render_change()
+    assert_patch(view, ~p"/admin/dashboard?#{[state: "online", view: "list", range: "6h"]}")
+    assert has_element?(view, "#activity-chart[phx-hook=Spark][data-chart]")
+
+    # a deep link with values the page doesn't know falls back to the defaults
+    {:ok, view, _} = live(conn, ~p"/admin/dashboard?provider=tart&state=bogus&range=2y")
+    assert has_element?(view, "#agent-agent_mac")
+    refute has_element?(view, "#agent-agent_pve")
+    assert has_element?(view, ~s|#activity-range option[value="1h"][selected]|)
+
+    {:ok, view, _} = live(conn, ~p"/admin/dashboard?state=paused")
+    assert has_element?(view, "#agents-empty", "No agents match")
+  end
+
+  test "the bell lists the last day's failures and links to the errors page", %{conn: conn} do
     agent!("agent_a")
     {:ok, view, _} = live(conn, ~p"/admin/dashboard")
+    refute has_element?(view, "#fleet-failures")
+    refute has_element?(view, "#notifications-dot")
+    assert has_element?(view, "#notifications-empty", "No errors in the last 24 hours")
+    refute has_element?(view, "#admin-nav a", "Errors")
 
-    html = view |> element("#available-agent_a") |> render_click()
-    assert Agents.get_agent("agent_a").unavailable_at
-    assert html =~ "Unavailable"
+    KuiperCoordinator.AgentFailures.record("agent_a", :runner_failed, "r1", "github:1", "boom")
+    send(view.pid, :refresh)
 
-    html = view |> element("#available-agent_a") |> render_click()
-    refute Agents.get_agent("agent_a").unavailable_at
-    refute html =~ ">\n                    Unavailable"
+    assert has_element?(view, "a#fleet-failures[href='/admin/errors']", "1 failure")
+    assert has_element?(view, "#notifications-dot")
+    assert has_element?(view, "#notifications-count", "1 in the last 24 hours")
+
+    assert has_element?(
+             view,
+             ~s|#notifications-list a[href="/admin/errors?agent=agent_a"]|,
+             "boom"
+           )
+
+    refute has_element?(view, "#notifications-empty")
+    assert has_element?(view, "#notifications-all[href='/admin/errors']")
+
+    # an agent at its cap swaps an old failure for a new one: the count stays, the list doesn't
+    KuiperCoordinator.Repo.delete_all(KuiperCoordinator.AgentFailures.Failure)
+    KuiperCoordinator.AgentFailures.record("agent_a", :runner_failed, "r2", "github:2", "bang")
+    send(view.pid, :refresh)
+
+    assert has_element?(view, "#notifications-count", "1 in the last 24 hours")
+    assert has_element?(view, "#notifications-list", "bang")
+    refute has_element?(view, "#notifications-list", "boom")
   end
 
   describe "update badge (#75)" do

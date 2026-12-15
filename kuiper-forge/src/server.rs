@@ -1004,13 +1004,19 @@ pub async fn run_server(
     }
 
     // Configure TLS with optional client auth
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
-        tokio_rustls::rustls::server::WebPkiClientVerifier::builder(root_store.into())
-            .allow_unauthenticated()
-            .build()
-            .context("Failed to create client verifier")?;
+        tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
+            root_store.into(),
+            provider.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .context("Failed to create client verifier")?;
 
-    let mut tls_config = tokio_rustls::rustls::ServerConfig::builder()
+    let mut tls_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Failed to configure TLS versions")?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
         .context("Failed to configure TLS")?;
@@ -1259,13 +1265,19 @@ async fn run_grpc_only_server(
                 .context("Failed to add CA cert to root store")?;
         }
 
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
         let client_verifier =
-            tokio_rustls::rustls::server::WebPkiClientVerifier::builder(root_store.into())
-                .allow_unauthenticated()
-                .build()
-                .context("Failed to create client verifier")?;
+            tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
+                root_store.into(),
+                provider.clone(),
+            )
+            .allow_unauthenticated()
+            .build()
+            .context("Failed to create client verifier")?;
 
-        let mut tls_config = tokio_rustls::rustls::ServerConfig::builder()
+        let mut tls_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("Failed to configure TLS versions")?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(certs, key)
             .context("Failed to configure TLS")?;

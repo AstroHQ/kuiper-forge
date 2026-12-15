@@ -1,14 +1,17 @@
-<main class="min-h-screen flex items-center justify-center px-4">
-  <div class="card w-full max-w-sm bg-base-100 shadow-xl">
-    <div class="card-body">
-      <h1 class="card-title text-2xl">Kuiper Forge</h1>
-      <p class="text-sm opacity-70">Sign in to the coordinator admin</p>
+<main class="forge flex min-h-screen items-center justify-center px-4" data-theme="forge">
+  <div class="panel w-full max-w-sm">
+    <div class="space-y-3 p-6">
+      <div class="flex items-center gap-3">
+        <img src={~p"/images/kuiper/logo.png"} alt="" width="48" height="48" />
+        <h1 class="!text-2xl">Kuiper Forge</h1>
+      </div>
+      <p class="text-secondary">Sign in to the coordinator admin</p>
 
-      <div :if={@error} role="alert" class="alert alert-error text-sm" id="login-error">
+      <div :if={@error} role="alert" class="alert alert-error" id="login-error">
         {@error}
       </div>
 
-      <.form for={%{}} as={:login} action={~p"/admin/login"} id="login-form" class="space-y-2">
+      <.form for={%{}} as={:login} action={~p"/admin/login"} id="login-form" class="space-y-1">
         <.input
           type="text"
           name="username"
