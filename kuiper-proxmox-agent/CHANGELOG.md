@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file. See [conven
 - - -
 
 
+## v0.6.5 - 2026-12-15
+#### Features
+- **(agents)** report host cpu, memory and storage in AgentStatus - (719d6f9) - *jfro*
+
+- - -
 ## v0.6.3 - 2026-11-27
 #### Features
 - **(proxmox-agent)** read the Proxmox token secret from an env var or a file - (afcf924) - *coreyx*
