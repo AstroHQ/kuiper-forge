@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.3.4 - 2026-12-15
+#### Features
+- **(agents)** report host cpu, memory and storage in AgentStatus - (719d6f9) - *jfro*
+
+- - -
 
 
 ## v0.3.1 - 2026-11-03
