@@ -309,32 +309,50 @@ defmodule KuiperCoordinator.Agents do
     # one transaction, so a failed chunk leaves nothing behind, and (agent_id, ts, seq) is unique,
     # so a retried batch that did land adds nothing (D25);
     # a per-agent lock so concurrent uploads can't all pass the cap with the same cutoff
-    {:ok, :ok} =
+    {:ok, ids} =
       Repo.transaction(fn ->
         Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [agent_id])
 
-        rows
-        |> Enum.chunk_every(1_000)
-        |> Enum.each(
-          &Repo.insert_all(LogLine, &1,
-            on_conflict: :nothing,
-            conflict_target: [:agent_id, :ts, :seq]
-          )
-        )
+        ids =
+          rows
+          |> Enum.chunk_every(1_000)
+          |> Enum.flat_map(fn chunk ->
+            {_, stored} =
+              Repo.insert_all(LogLine, chunk,
+                on_conflict: :nothing,
+                conflict_target: [:agent_id, :ts, :seq],
+                returning: [:id]
+              )
+
+            Enum.map(stored, & &1.id)
+          end)
 
         cap_logs(agent_id)
-        :ok
+        ids
       end)
 
     # after the commit, so a live log page that hears this can read the new rows
     Phoenix.PubSub.broadcast(KuiperCoordinator.PubSub, logs_topic(agent_id), :new_logs)
-    Phoenix.PubSub.broadcast(KuiperCoordinator.PubSub, @fleet_logs_topic, :new_logs)
+
+    if ids != [] do
+      {first, last} = Enum.min_max(ids)
+
+      Phoenix.PubSub.broadcast(
+        KuiperCoordinator.PubSub,
+        @fleet_logs_topic,
+        {:new_logs, first, last}
+      )
+    end
+
     :ok
   end
 
   defp logs_topic(agent_id), do: "agent_logs:" <> agent_id
 
-  @doc "Subscribes the caller to `:new_logs` whenever any agent's batch is stored."
+  @doc """
+  Subscribes the caller to `{:new_logs, first_id, last_id}` whenever any agent's batch is stored:
+  the row ids the batch is in.
+  """
   def subscribe_fleet_logs,
     do: Phoenix.PubSub.subscribe(KuiperCoordinator.PubSub, @fleet_logs_topic)
 
@@ -513,6 +531,23 @@ defmodule KuiperCoordinator.Agents do
     end)
     |> search_logs(opts[:search])
     |> Repo.all()
+  end
+
+  @doc """
+  The lines of rows `first_id` to `last_id` at `min_level` or more severe, in insertion order, at
+  most `limit` (the newest when there are more): one stored batch, for a live page. `opts` as
+  `fleet_logs/4`.
+  """
+  def fleet_logs_between(min_level, first_id, last_id, limit, opts \\ []) do
+    from(l in LogLine,
+      where: l.level <= ^min_level and l.id >= ^first_id and l.id <= ^last_id,
+      order_by: [desc: l.id],
+      limit: ^limit
+    )
+    |> then(fn q -> if id = opts[:agent_id], do: where(q, [l], l.agent_id == ^id), else: q end)
+    |> search_logs(opts[:search])
+    |> Repo.all()
+    |> Enum.reverse()
   end
 
   @doc "The newest stored log row's id across every agent, 0 when there are none."

@@ -83,7 +83,8 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLive do
     |> stream(:lines, Enum.reverse(lines), reset: true)
   end
 
-  defp ids(lines), do: MapSet.new(lines, & &1.id)
+  # oldest first, as the page shows them
+  defp ids(lines), do: lines |> Enum.map(& &1.id) |> Enum.reverse()
 
   defp follow(socket, live?) do
     cond do
@@ -101,35 +102,42 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLive do
   end
 
   @impl true
-  def handle_info(:new_logs, %{assigns: %{live?: true}} = socket) do
-    %{min_level: min_level, shown: shown, count: count} = socket.assigns
+  def handle_info({:new_logs, first, last}, %{assigns: %{live?: true}} = socket) do
+    %{min_level: min_level, shown: shown, older: older} = socket.assigns
 
-    # the newest page again, not "rows after the last id": two agents' uploads can commit out of id order,
-    # so a row can turn up below one already shown
-    page = Agents.fleet_logs(min_level, nil, @page_size, opts(socket.assigns))
-    new = page |> Enum.reject(&MapSet.member?(shown, &1.id)) |> Enum.reverse()
-    newest_shown = Enum.max(shown, fn -> 0 end)
+    # only the batch's own rows, so a search doesn't scan the table again for every upload
+    lines = Agents.fleet_logs_between(min_level, first, last, @page_size, opts(socket.assigns))
+    {socket, shown} = Enum.reduce(lines, {socket, shown}, &place/2)
 
-    socket =
-      cond do
-        new == [] ->
-          socket
+    # a full page drops its oldest line for each new one, so older lines start below what is left
+    older = if length(shown) == @page_size, do: hd(shown), else: older
 
-        hd(new).id > newest_shown ->
-          new
-          |> Enum.reduce(socket, &stream_insert(&2, :lines, &1, limit: -@page_size))
-          |> assign(count: min(count + length(new), @page_size))
-
-        true ->
-          socket
-          |> stream(:lines, Enum.reverse(page), reset: true)
-          |> assign(count: length(page))
-      end
-
-    {:noreply, assign(socket, shown: ids(page), empty?: socket.assigns.empty? and page == [])}
+    {:noreply,
+     assign(socket, shown: shown, older: older, count: length(shown), empty?: shown == [])}
   end
 
-  def handle_info(:new_logs, socket), do: {:noreply, socket}
+  def handle_info({:new_logs, _first, _last}, socket), do: {:noreply, socket}
+
+  # puts a line at its place by row id: two agents' uploads can commit out of id order, so a new line can
+  # belong between shown ones. `shown` is the ids on the page, oldest first
+  defp place(line, {socket, shown}) do
+    at = Enum.count(shown, &(&1 < line.id))
+
+    cond do
+      line.id in shown ->
+        {socket, shown}
+
+      # older than a full page, "Load older" has it
+      at == 0 and length(shown) == @page_size ->
+        {socket, shown}
+
+      true ->
+        index = if at == length(shown), do: -1, else: at
+
+        {stream_insert(socket, :lines, line, at: index, limit: -@page_size),
+         shown |> List.insert_at(at, line.id) |> Enum.take(-@page_size)}
+    end
+  end
 
   @impl true
   def handle_event("filter", params, socket) do

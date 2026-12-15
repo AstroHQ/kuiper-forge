@@ -107,6 +107,23 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLiveTest do
     refute has_element?(view, "#log-view", "line 1 ")
     assert has_element?(view, "#live")
 
+    # a new line pushes the oldest one off the live page, "Load older" then starts at that one
+    {:ok, tail, _} = live(conn, ~p"/admin/logs?live=1")
+
+    :ok =
+      Agents.insert_log_batch(
+        "agent_a",
+        [%{timestamp_micros: t + 600, seq: 0, level: "INFO", target: "t", message: "line 502"}],
+        0
+      )
+
+    _ = :sys.get_state(tail.pid)
+    assert has_element?(tail, "#log-view", "line 502")
+    refute has_element?(tail, "#log-view", "line 2 ")
+    tail |> element("#older-logs") |> render_click()
+    assert has_element?(tail, "#log-count", "2")
+    assert has_element?(tail, "#log-view", "line 2")
+
     view |> element("#older-logs") |> render_click()
     assert has_element?(view, "#log-count", "1")
     assert has_element?(view, "#log-view .log-message", "line 1")
@@ -150,16 +167,20 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLiveTest do
     late = log!("agent_a", System.os_time(:microsecond), 3, "committed late")
     newer = log!("agent_b", System.os_time(:microsecond), 3, "committed first")
     Repo.delete!(late)
-    send(view.pid, :new_logs)
+    send(view.pid, {:new_logs, newer.id, newer.id})
     assert has_element?(view, "#log-view", "committed first")
 
     Repo.insert!(%{late | __meta__: %Ecto.Schema.Metadata{state: :built, source: "agent_logs"}})
-    send(view.pid, :new_logs)
+    send(view.pid, {:new_logs, late.id, late.id})
     html = view |> element("#log-view") |> render()
     assert html =~ "committed late"
     at = &(html |> :binary.match(&1) |> elem(0))
     assert at.("committed late") < at.("committed first")
     assert newer.id > late.id
+
+    # the same batch heard twice adds nothing
+    send(view.pid, {:new_logs, late.id, newer.id})
+    assert has_element?(view, "#log-count", "5")
 
     # without live, an upload doesn't change the page
     {:ok, still, _} = live(conn, ~p"/admin/logs")
