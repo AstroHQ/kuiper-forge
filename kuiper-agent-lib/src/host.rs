@@ -4,6 +4,7 @@
 //! asks that machine instead.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -22,6 +23,8 @@ struct Inner {
     system: Option<Mutex<(System, Instant)>>,
     /// Somewhere on the volume the VM disks are on
     storage: PathBuf,
+    /// A read is running. The caller can give up on one that hangs, its thread goes on
+    reading: AtomicBool,
     cpu_model: String,
     arch: String,
 }
@@ -42,13 +45,14 @@ impl LocalHost {
         Self(Arc::new(Inner {
             system: system.map(|system| Mutex::new((system, Instant::now()))),
             storage: storage.into(),
+            reading: AtomicBool::new(false),
             cpu_model,
             arch: arch_name(&System::cpu_arch()),
         }))
     }
 
     /// CPU usage since the last sample (since [`Self::new`] for the first), memory and storage as they are now.
-    /// `sampled_at_ms` is left for the caller. None if the read panicked.
+    /// `sampled_at_ms` is left for the caller. None if the read panicked, or if an earlier read is still stuck.
     pub async fn sample(&self) -> Option<HostMetrics> {
         // asked again too soon, sysinfo keeps its last CPU figure, which is 0 before the first real one
         if let Some(system) = &self.0.system {
@@ -56,9 +60,26 @@ impl LocalHost {
             tokio::time::sleep(MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(since.elapsed())).await;
         }
 
-        // statvfs can hang on a dead network mount
+        // statvfs can hang on a dead network mount. one stuck thread is enough, so no new read until it returns
+        if self.0.reading.swap(true, Ordering::AcqRel) {
+            return None;
+        }
         let inner = self.0.clone();
-        tokio::task::spawn_blocking(move || inner.read()).await.ok()
+        tokio::task::spawn_blocking(move || {
+            let _done = Reading(&inner.reading);
+            inner.read()
+        })
+        .await
+        .ok()
+    }
+}
+
+/// Clears the flag when the read ends, however it ends.
+struct Reading<'a>(&'a AtomicBool);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -155,6 +176,17 @@ mod tests {
             assert!(sample.storage_total_bytes > 0);
             assert!(sample.storage_used_bytes <= sample.storage_total_bytes);
         }
+    }
+
+    #[tokio::test]
+    async fn test_no_second_read_while_one_is_stuck() {
+        let host = LocalHost::new("/");
+        host.0.reading.store(true, Ordering::Release);
+        assert!(host.sample().await.is_none());
+
+        host.0.reading.store(false, Ordering::Release);
+        assert!(host.sample().await.is_some());
+        assert!(host.sample().await.is_some());
     }
 
     #[test]
