@@ -29,6 +29,7 @@ reqwest = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 gethostname = { workspace = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

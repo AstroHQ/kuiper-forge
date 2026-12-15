@@ -326,6 +326,7 @@ async fn test_agent_service_requires_mtls_grpc_only_mode() {
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await
@@ -413,6 +414,7 @@ async fn test_agent_service_requires_mtls_webhook_mode() {
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await
@@ -786,6 +788,7 @@ async fn connect_with_version(
             images: vec![],
             supports_image_updates: false,
             supports_image_checks: false,
+            host: None,
         })),
     })
     .await
