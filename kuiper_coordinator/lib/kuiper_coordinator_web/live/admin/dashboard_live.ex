@@ -186,8 +186,7 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLive do
             <h2>Fleet capacity</h2>
             <span class="text-[13px] text-secondary">
               <b class="font-normal text-base-content" id="stat-connected">{@capacity.online}</b>
-              / <span id="stat-registered">{@capacity.agents}</span>
-              online
+              / <span id="stat-registered">{@capacity.agents}</span> online
             </span>
           </div>
           <.capacity_meter

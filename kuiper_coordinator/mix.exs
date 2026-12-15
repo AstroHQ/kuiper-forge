@@ -76,6 +76,10 @@ defmodule KuiperCoordinator.MixProject do
       {:protobuf, "~> 0.17"},
       {:grpc, "~> 1.1"},
       {:grpc_server, "~> 1.1"},
+
+      # TODO: drop once grpc_server works with the next cowboy minor. with it, every call on the management socket
+      # fails with an HTTP/2 protocol error, not sure why yet
+      {:cowboy, "~> 2.21.0"},
       {:x509, "~> 0.9"},
       {:cloak_ecto, "~> 1.3"},
       {:argon2_elixir, "~> 4.1"},
