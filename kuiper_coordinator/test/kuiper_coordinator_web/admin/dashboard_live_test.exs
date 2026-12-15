@@ -266,6 +266,15 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLiveTest do
 
     refute has_element?(view, "#notifications-empty")
     assert has_element?(view, "#notifications-all[href='/admin/errors']")
+
+    # an agent at its cap swaps an old failure for a new one: the count stays, the list doesn't
+    KuiperCoordinator.Repo.delete_all(KuiperCoordinator.AgentFailures.Failure)
+    KuiperCoordinator.AgentFailures.record("agent_a", :runner_failed, "r2", "github:2", "bang")
+    send(view.pid, :refresh)
+
+    assert has_element?(view, "#notifications-count", "1 in the last 24 hours")
+    assert has_element?(view, "#notifications-list", "bang")
+    refute has_element?(view, "#notifications-list", "boom")
   end
 
   describe "update badge (#75)" do

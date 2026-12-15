@@ -46,8 +46,8 @@ defmodule KuiperCoordinatorWeb.Admin.DashboardLive do
     # a job still waiting at `since` was seen before it
     activity =
       Summary.activity(
-        RunHistory.runs_alive_since(since),
-        RunHistory.jobs_since(since - @day_ms),
+        RunHistory.run_spans_alive_since(since),
+        RunHistory.job_waits_since(since - @day_ms),
         since,
         now,
         @chart_points

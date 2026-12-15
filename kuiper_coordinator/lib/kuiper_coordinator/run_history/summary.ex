@@ -418,9 +418,22 @@ defmodule KuiperCoordinator.RunHistory.Summary do
     %{
       queue: job && span(job.seen_at, r.requested_at),
       runner: job && span(job.seen_at, r.started_at),
-      runtime: span(r.job_started_at, r.finished_at)
+      runtime: job_runtime(r, job)
     }
   end
+
+  # the forge's own start and completion when it sent both. the runner's times are the fallback: they end
+  # after the VM is destroyed, and a forgejo runner has no job start
+  defp job_runtime(r, %{started_at: from, completed_at: to} = job)
+       when is_integer(from) and is_integer(to) do
+    if ran_job?(r, job), do: span(from, to), else: span(r.job_started_at, r.finished_at)
+  end
+
+  defp job_runtime(r, _job), do: span(r.job_started_at, r.finished_at)
+
+  # a retried job has several runners, only one ran it
+  defp ran_job?(r, %{runner_name: name}) when is_binary(name), do: r.runner_name == name
+  defp ran_job?(r, _job), do: r.outcome == "completed"
 
   @doc """
   Queue wait, time to runner and job runtime over the runs that finished (completed or failed)
@@ -481,34 +494,32 @@ defmodule KuiperCoordinator.RunHistory.Summary do
 
   @doc """
   How many runners existed and how many jobs waited for one at `points` moments from `since` to
-  `now`. A job waits from its first sighting until a runner is made for it.
+  `now`. `runs` and `waits` are `{from, until}` pairs, `until` nil while it goes on
+  (`RunHistory.run_spans_alive_since/1`, `RunHistory.job_waits_since/1`).
   """
-  def activity(runs, jobs, since, now, points) do
+  def activity(runs, waits, since, now, points) do
     step = max(div(now - since, points - 1), 1)
-
-    queue_end = fn j ->
-      j.first_runner_at || j.started_at || j.completed_at || if(j.outcome, do: j.seen_at)
-    end
-
-    waits = for j <- jobs, do: {j.seen_at, queue_end.(j)}
-
     times = for i <- 0..(points - 1), do: if(i == points - 1, do: now, else: since + i * step)
-
-    %{
-      times: times,
-      running:
-        for t <- times do
-          Enum.count(
-            runs,
-            &(&1.requested_at <= t and (is_nil(&1.finished_at) or &1.finished_at > t))
-          )
-        end,
-      queued:
-        for t <- times do
-          Enum.count(waits, fn {from, to} -> from <= t and (is_nil(to) or to > t) end)
-        end
-    }
+    %{times: times, running: open_at(runs, times), queued: open_at(waits, times)}
   end
+
+  # how many spans are open at each of `times` (ascending): those begun less those ended, in one pass
+  defp open_at(spans, times) do
+    begun = spans |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+    ended = Enum.sort(for {from, to} <- spans, to != nil, do: max(from, to))
+
+    {counts, _, _} =
+      Enum.reduce(times, {[], {begun, 0}, {ended, 0}}, fn t, {counts, begun, ended} ->
+        {_, b} = begun = passed(begun, t)
+        {_, e} = ended = passed(ended, t)
+        {[b - e | counts], begun, ended}
+      end)
+
+    Enum.reverse(counts)
+  end
+
+  defp passed({[at | rest], n}, t) when at <= t, do: passed({rest, n + 1}, t)
+  defp passed(state, _t), do: state
 
   @doc "Durations as the fleet pages write them: `8s`, `1m 11s`, `2h 5m`, and a dash for none."
   def fmt_short(nil), do: "—"

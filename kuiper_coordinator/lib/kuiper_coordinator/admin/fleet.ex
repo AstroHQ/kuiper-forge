@@ -142,7 +142,7 @@ defmodule KuiperCoordinator.Admin.Fleet do
 
   @doc """
   Where a job in the run history is, as `{status, tone, label}`. A job with no outcome is
-  queued until the forge says it started.
+  queued until the forge says it started. `RunHistory.list_jobs/1` filters by the same rules.
   """
   def job_status(%{outcome: nil, started_at: nil}), do: {:queued, :warning, "Queued"}
   def job_status(%{outcome: nil}), do: {:running, :success, "Running"}
@@ -150,8 +150,15 @@ defmodule KuiperCoordinator.Admin.Fleet do
   def job_status(%{outcome: "abandoned"}), do: {:abandoned, :error, "Abandoned"}
   def job_status(%{outcome: "gone"}), do: {:gone, :muted, "Taken elsewhere"}
 
+  # a job-start webhook already says ran, the conclusion comes with the completion
+  def job_status(%{outcome: "ran", conclusion: nil, started_at: at, completed_at: nil})
+      when is_integer(at),
+      do: {:running, :success, "Running"}
+
   def job_status(%{outcome: "ran", conclusion: c}) when c in [nil, "success"],
     do: {:completed, :muted, "Completed"}
+
+  def job_status(%{outcome: "ran", conclusion: "skipped"}), do: {:skipped, :muted, "Skipped"}
 
   def job_status(%{outcome: "ran", conclusion: "cancelled"}),
     do: {:cancelled, :muted, "Cancelled"}

@@ -128,6 +128,34 @@ defmodule KuiperCoordinatorWeb.Admin.JobsLiveTest do
     assert has_element?(view, "#job-count", "4")
   end
 
+  test "a started job is running until its completion, and a skipped one isn't a failure", %{
+    conn: conn
+  } do
+    seed()
+    # as the webhooks leave them: job_started says ran, forgejo's skip is a conclusion
+    RunHistory.job_seen(%{job_key: "github:going"})
+    RunHistory.job_started("github:going", "lin-2", DateTime.utc_now())
+    RunHistory.job_seen(%{job_key: "forgejo:skip"})
+    RunHistory.job_completed("forgejo:skip", "skipped", DateTime.utc_now())
+
+    shown = fn status ->
+      {:ok, view, _} = live(conn, ~p"/admin/jobs?#{[status: status]}")
+
+      for key <- ~w(github:going forgejo:skip github:live github:done github:bad),
+          has_element?(view, "#job-" <> String.replace(key, ":", "\\:")),
+          do: key
+    end
+
+    assert shown.("running") == ~w(github:going github:live)
+    assert shown.("completed") == ~w(github:done)
+    assert shown.("failed") == ~w(github:bad)
+    assert shown.("skipped") == ~w(forgejo:skip)
+
+    {:ok, view, _} = live(conn, ~p"/admin/jobs")
+    assert has_element?(view, "#job-github\\:going[data-status=running]", "Running")
+    assert has_element?(view, "#job-forgejo\\:skip[data-status=skipped]", "Skipped")
+  end
+
   test "a row opens the drawer with the job's agent, runner, image and times", %{conn: conn} do
     seed()
     {:ok, view, _} = live(conn, ~p"/admin/jobs?status=completed")

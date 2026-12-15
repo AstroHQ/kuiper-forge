@@ -114,6 +114,20 @@ defmodule KuiperCoordinatorWeb.Admin.LogsLiveTest do
     refute has_element?(view, "#live")
   end
 
+  test "a short page offers the rows below its scan, except for one agent's lines" do
+    seed()
+    # nothing below the oldest row
+    assert Agents.fleet_logs_below(nil) == nil
+
+    far = Agents.last_fleet_log_id() + 1_000_000
+    assert Agents.fleet_logs_below(far) < far
+    assert Agents.fleet_logs_below(far, agent_id: "agent_a") == nil
+
+    # one agent's lines are read however far down they are
+    assert [_, _] = Agents.fleet_logs(5, far, 10, agent_id: "agent_a")
+    assert [] = Agents.fleet_logs(5, far, 10)
+  end
+
   test "live tail appends new lines from any agent, at the chosen filters", %{conn: conn} do
     seed()
     {:ok, view, _} = live(conn, ~p"/admin/logs?live=1&level=info")

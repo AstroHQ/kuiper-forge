@@ -144,7 +144,7 @@ defmodule KuiperCoordinator.Admin.FleetTest do
   end
 
   test "a job's status from its history row" do
-    job = %{outcome: nil, started_at: nil, conclusion: nil}
+    job = %{outcome: nil, started_at: nil, completed_at: nil, conclusion: nil}
     assert {:queued, _, "Queued"} = Fleet.job_status(job)
     assert {:running, _, "Running"} = Fleet.job_status(%{job | started_at: 1})
     assert {:completed, _, _} = Fleet.job_status(%{job | outcome: "ran", conclusion: "success"})
@@ -153,6 +153,18 @@ defmodule KuiperCoordinator.Admin.FleetTest do
     assert {:cancelled, _, _} = Fleet.job_status(%{job | outcome: "cancelled"})
     assert {:abandoned, :error, _} = Fleet.job_status(%{job | outcome: "abandoned"})
     assert {:gone, _, _} = Fleet.job_status(%{job | outcome: "gone"})
+  end
+
+  test "a job-start webhook says ran: running until the completion, a skip isn't a failure" do
+    job = %{outcome: "ran", started_at: 1, completed_at: nil, conclusion: nil}
+    assert {:running, _, "Running"} = Fleet.job_status(job)
+    assert {:completed, _, _} = Fleet.job_status(%{job | completed_at: 2})
+    assert {:completed, _, _} = Fleet.job_status(%{job | completed_at: 2, conclusion: "success"})
+    assert {:failed, _, _} = Fleet.job_status(%{job | completed_at: 2, conclusion: "failure"})
+    assert {:skipped, :muted, "Skipped"} = Fleet.job_status(%{job | conclusion: "skipped"})
+
+    # polling: the runner took it, the forge sends no times
+    assert {:completed, _, _} = Fleet.job_status(%{job | started_at: nil})
   end
 
   test "ranges: the history's list with a label each, unknown ones fall back" do

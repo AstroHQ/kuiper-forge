@@ -301,7 +301,7 @@ defmodule KuiperCoordinator.RunHistory do
     |> Repo.all()
   end
 
-  @job_statuses ~w(queued running completed failed cancelled)
+  @job_statuses ~w(queued running completed failed cancelled skipped)
 
   @doc "The statuses `list_jobs/1` filters by."
   def job_statuses, do: @job_statuses
@@ -318,23 +318,43 @@ defmodule KuiperCoordinator.RunHistory do
     |> Repo.all()
   end
 
+  # the same rules as `Fleet.job_status/1`
   defp job_status(q, "queued"), do: where(q, [j], is_nil(j.outcome) and is_nil(j.started_at))
-  defp job_status(q, "running"), do: where(q, [j], is_nil(j.outcome) and not is_nil(j.started_at))
 
-  defp job_status(q, "completed"),
-    do: where(q, [j], j.outcome == "ran" and (is_nil(j.conclusion) or j.conclusion == "success"))
+  defp job_status(q, "running") do
+    where(
+      q,
+      [j],
+      not is_nil(j.started_at) and
+        (is_nil(j.outcome) or
+           (j.outcome == "ran" and is_nil(j.conclusion) and is_nil(j.completed_at)))
+    )
+  end
+
+  defp job_status(q, "completed") do
+    where(
+      q,
+      [j],
+      j.outcome == "ran" and
+        (j.conclusion == "success" or
+           (is_nil(j.conclusion) and (is_nil(j.started_at) or not is_nil(j.completed_at))))
+    )
+  end
 
   defp job_status(q, "failed") do
     where(
       q,
       [j],
       j.outcome == "abandoned" or
-        (j.outcome == "ran" and j.conclusion not in ["success", "cancelled"])
+        (j.outcome == "ran" and j.conclusion not in ["success", "cancelled", "skipped"])
     )
   end
 
   defp job_status(q, "cancelled"),
     do: where(q, [j], j.outcome == "cancelled" or j.conclusion == "cancelled")
+
+  defp job_status(q, "skipped"),
+    do: where(q, [j], j.outcome == "ran" and j.conclusion == "skipped")
 
   defp job_status(q, _all), do: q
 
@@ -367,6 +387,37 @@ defmodule KuiperCoordinator.RunHistory do
   @doc "The runner rows for `names`, in no order. Runners from before the history have none."
   def runs_named([]), do: []
   def runs_named(names), do: Repo.all(from(r in RunnerRun, where: r.runner_name in ^names))
+
+  @doc "`{requested_at, finished_at}` of the rows `runs_alive_since/1` returns, for `Summary.activity/5`."
+  def run_spans_alive_since(since_ms) do
+    from(r in RunnerRun,
+      where: r.requested_at >= ^(since_ms - 86_400_000),
+      where: is_nil(r.finished_at) or r.finished_at >= ^since_ms,
+      select: {r.requested_at, r.finished_at}
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  `{seen_at, until}` of the jobs seen at or after `since_ms`: how long each waited for a runner.
+  `until` is nil for a job that still waits.
+  """
+  def job_waits_since(since_ms) do
+    from(j in JobRun,
+      where: j.seen_at >= ^since_ms,
+      select:
+        {j.seen_at,
+         fragment(
+           "COALESCE(?, ?, ?, CASE WHEN ? IS NOT NULL THEN ? END)",
+           j.first_runner_at,
+           j.started_at,
+           j.completed_at,
+           j.outcome,
+           j.seen_at
+         )}
+    )
+    |> Repo.all()
+  end
 
   @doc "Job rows seen at or after `since_ms`, oldest first."
   def jobs_since(since_ms),

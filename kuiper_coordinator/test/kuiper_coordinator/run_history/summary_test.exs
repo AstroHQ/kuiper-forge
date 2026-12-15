@@ -119,6 +119,39 @@ defmodule KuiperCoordinator.RunHistory.SummaryTest do
     assert s.pickup.p50 == 2_000
   end
 
+  test "job runtime is the forge's start to completion, on the runner that ran it" do
+    failed = %{run("a", 0, "failed") | job_key: "forgejo:1", finished_at: 5_000}
+
+    # no job start on a forgejo runner, and it finishes after the VM is destroyed
+    ok = %{run("b", 6_000, "completed") | job_key: "forgejo:1", finished_at: 90_000}
+    job = %JobRun{job_key: "forgejo:1", seen_at: 0, started_at: 10_000, completed_at: 70_000}
+
+    perf = Summary.performance([failed, ok], %{"forgejo:1" => job}, 0, 100_000)
+    runtime = Enum.find(perf.metrics, &(&1.key == :runtime))
+    assert {runtime.total.count, runtime.total.p50} == {1, 60_000}
+
+    # no completion from the forge: the runner's own times
+    gh = %{
+      run("c", 0, "completed")
+      | job_key: "github:2",
+        job_started_at: 1_000,
+        finished_at: 9_000
+    }
+
+    job = %JobRun{job_key: "github:2", seen_at: 0, started_at: 1_000}
+    perf = Summary.performance([gh], %{"github:2" => job}, 0, 100_000)
+    assert Enum.find(perf.metrics, &(&1.key == :runtime)).total.p50 == 8_000
+  end
+
+  test "activity counts what is open at each point" do
+    runs = [{0, 25}, {10, nil}, {40, 45}]
+    waits = [{5, 15}, {20, 20}, {30, nil}]
+    a = Summary.activity(runs, waits, 0, 40, 5)
+    assert a.times == [0, 10, 20, 30, 40]
+    assert a.running == [1, 2, 2, 1, 2]
+    assert a.queued == [0, 1, 0, 1, 1]
+  end
+
   test "polling jobs with no runner name use the runner that completed them" do
     ok = %{run("b", 20_000, "completed") | job_key: "forgejo:9", started_at: 25_000}
 

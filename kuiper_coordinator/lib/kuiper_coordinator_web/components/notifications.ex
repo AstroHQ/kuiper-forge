@@ -14,18 +14,36 @@ defmodule KuiperCoordinatorWeb.Notifications do
   @impl true
   def update(%{count: count, id: id}, socket) do
     # pages recount on their own refresh, so the list is only read again when the count changes
+    now = DateTime.utc_now()
+
     socket =
       if socket.assigns[:count] == count,
         do: socket,
-        else: assign(socket, failures: recent(count))
+        else: assign(socket, failures: recent(count, now))
 
-    {:ok, assign(socket, id: id, count: count)}
+    {:ok, assign(socket, id: id, count: count, now: now)}
   end
 
-  defp recent(0), do: []
-
-  defp recent(_count) do
+  # a page's refresh, by `send_update` (`refresh/0`). the count alone misses an agent at its cap, which swaps
+  # an old failure for each new one. also moves the ages on
+  def update(%{latest: latest}, socket) do
     now = DateTime.utc_now()
+
+    socket =
+      if socket.assigns[:latest] == latest,
+        do: socket,
+        else: assign(socket, failures: recent(1, now), latest: latest)
+
+    {:ok, assign(socket, now: now)}
+  end
+
+  @doc "Tells the bell on the calling LiveView's page what the newest failure is now."
+  def refresh,
+    do: send_update(__MODULE__, id: "notifications-bell", latest: AgentFailures.latest_id())
+
+  defp recent(0, _now), do: []
+
+  defp recent(_count, now) do
     since = DateTime.add(now, -86_400)
     names = Map.new(Agents.list_agents(), &{&1.agent_id, &1.hostname})
 
@@ -37,7 +55,7 @@ defmodule KuiperCoordinatorWeb.Notifications do
         message: f.message,
         agent_id: f.agent_id,
         hostname: Map.get(names, f.agent_id, f.agent_id),
-        ago: Dashboard.format_age(DateTime.diff(now, f.occurred_at))
+        occurred_at: f.occurred_at
       }
     end
   end
@@ -93,7 +111,9 @@ defmodule KuiperCoordinatorWeb.Notifications do
             >
               <span class="flex items-center justify-between gap-3">
                 <.failure_pill kind={f.kind} />
-                <span class="shrink-0 text-xs text-secondary">{f.ago} ago</span>
+                <span class="shrink-0 text-xs text-secondary">{Dashboard.format_age(
+                  max(DateTime.diff(@now, f.occurred_at), 0)
+                )} ago</span>
               </span>
               <span class="mt-1.5 block truncate text-[13px]" title={f.message}>{f.message}</span>
               <span class="mt-0.5 block truncate text-xs text-secondary">{f.hostname}</span>

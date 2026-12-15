@@ -93,6 +93,12 @@ defmodule KuiperCoordinator.AgentFailures do
     |> Repo.all()
   end
 
+  @doc "The newest failure's id, nil when there are none."
+  def latest_id do
+    from(f in Failure, order_by: [desc: f.occurred_at], limit: 1, select: f.id)
+    |> Repo.one(log: false)
+  end
+
   @doc "How many failures were recorded since `since`."
   def count_since(%DateTime{} = since),
     do: Repo.aggregate(from(f in Failure, where: f.occurred_at >= ^since), :count)

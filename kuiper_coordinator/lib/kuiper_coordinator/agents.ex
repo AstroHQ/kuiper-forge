@@ -482,6 +482,17 @@ defmodule KuiperCoordinator.Agents do
   @fleet_log_window 200_000
 
   @doc """
+  Where the page after one that ended at `before_id` starts when it came back short: the bottom
+  of the rows it scanned. Nil when there is nothing below, or when `opts` names an agent (its
+  lines are all read).
+  """
+  def fleet_logs_below(before_id, opts \\ []) do
+    bottom = (before_id || last_fleet_log_id() + 1) - @fleet_log_window
+    first = Repo.one(from(l in LogLine, select: min(l.id)), log: false)
+    if is_nil(opts[:agent_id]) and first != nil and bottom > first, do: bottom
+  end
+
+  @doc """
   Every agent's lines at `min_level` or more severe, newest stored first, at most `limit`, older
   than row `before_id` when given. `opts`: `:agent_id` keeps one agent's lines, `:search` those
   whose message or target contains the text.
@@ -490,11 +501,16 @@ defmodule KuiperCoordinator.Agents do
     top = before_id || last_fleet_log_id() + 1
 
     from(l in LogLine,
-      where: l.level <= ^min_level and l.id < ^top and l.id >= ^(top - @fleet_log_window),
+      where: l.level <= ^min_level and l.id < ^top,
       order_by: [desc: l.id],
       limit: ^limit
     )
-    |> then(fn q -> if id = opts[:agent_id], do: where(q, [l], l.agent_id == ^id), else: q end)
+    |> then(fn q ->
+      # one agent's lines are few and indexed, so a quiet agent's are found however old
+      if id = opts[:agent_id],
+        do: where(q, [l], l.agent_id == ^id),
+        else: where(q, [l], l.id >= ^(top - @fleet_log_window))
+    end)
     |> search_logs(opts[:search])
     |> Repo.all()
   end

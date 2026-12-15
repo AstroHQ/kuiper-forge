@@ -13,7 +13,6 @@ defmodule KuiperCoordinator.Admin.Dashboard do
   alias Cirunner.Agent.{AgentStatus, CapacityLimit, LabelSet}
   alias KuiperCoordinator.{AgentFailures, AgentRegistry, Agents, Jobs, RunHistory, Runners}
   alias KuiperCoordinator.Admin.Fleet
-  alias KuiperCoordinator.RunHistory.Summary
 
   @total "total"
 
@@ -29,8 +28,6 @@ defmodule KuiperCoordinator.Admin.Dashboard do
       connected_agents: map_size(connected),
       active_runners: length(runners),
       runners: runner_views(runners, runs, agents, now),
-      success_24h:
-        Summary.total(RunHistory.runs_since(DateTime.to_unix(day_ago, :millisecond))).success_pct,
       failures_24h: AgentFailures.count_since(day_ago),
       pending_jobs: pending_jobs(Jobs.list_pending(), runners, connected, agents, now),
       capacity: capacity_summary(agents),

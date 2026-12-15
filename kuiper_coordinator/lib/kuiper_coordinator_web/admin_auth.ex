@@ -99,12 +99,21 @@ defmodule KuiperCoordinatorWeb.AdminAuth do
     case Admin.session_user(session[@session_key]) do
       %Admin.User{} = admin ->
         {:cont,
-         Phoenix.Component.assign(socket,
+         socket
+         |> Phoenix.Component.assign(
            current_admin: admin,
            admin_session_id: session[@session_key],
            # the count beside Errors in the nav; pages that refresh reassign it
            failures_24h: KuiperCoordinator.AgentFailures.count_last_day()
-         )}
+         )
+         |> Phoenix.LiveView.attach_hook(:bell, :handle_info, fn
+           :refresh, socket ->
+             KuiperCoordinatorWeb.Notifications.refresh()
+             {:cont, socket}
+
+           _msg, socket ->
+             {:cont, socket}
+         end)}
 
       _ ->
         {:halt, Phoenix.LiveView.redirect(socket, to: ~p"/admin/login")}

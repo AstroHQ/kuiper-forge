@@ -54,6 +54,28 @@ defmodule KuiperCoordinatorWeb.Admin.ImagesLiveTest do
     refute has_element?(view, "#check-all")
   end
 
+  test "a connected agent that reports no images is still connected", %{conn: conn} do
+    agent!("lin1", %{agent_type: "libvirt"})
+    connect!("lin1", status([]))
+    {:ok, view, _} = live(conn, ~p"/admin/images")
+    assert has_element?(view, "#catalog-empty", "reported no images")
+  end
+
+  test "up to date only when every host's copy was checked" do
+    install = fn image -> %{agent_id: "a", hostname: "h", image: image} end
+    checked = tahoe("sha256:aa")
+
+    catalog =
+      &(&1 |> Enum.map(install) |> KuiperCoordinatorWeb.Admin.ImagesLive.catalog() |> hd())
+
+    assert catalog.([checked, checked]).checked?
+    refute catalog.([checked, tahoe("sha256:aa", checked_at: 0)]).checked?
+    refute catalog.([checked, tahoe("sha256:aa", check_error: "registry down")]).checked?
+
+    # a local copy has nothing to check
+    assert catalog.([checked, %ImageInfo{name: "tahoe-xcode26"}]).checked?
+  end
+
   test "one row per image, with its agents and mixed revisions", %{conn: conn} do
     seed()
     {:ok, view, _} = live(conn, ~p"/admin/images")

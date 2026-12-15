@@ -36,11 +36,14 @@ defmodule KuiperCoordinatorWeb.Admin.ImagesLive do
   defp load(socket) do
     hosts = Map.new(Agents.list_agents(), &{&1.agent_id, &1})
 
-    installs =
+    connected =
       for %{agent_id: id, status: %AgentStatus{} = s} <- AgentRegistry.list(),
           agent = hosts[id],
           agent && is_nil(agent.revoked_at),
-          image <- s.images do
+          do: {id, agent, s}
+
+    installs =
+      for {id, agent, s} <- connected, image <- s.images do
         %{
           agent_id: id,
           hostname: agent.hostname,
@@ -52,7 +55,9 @@ defmodule KuiperCoordinatorWeb.Admin.ImagesLive do
 
     assign(socket,
       catalog: catalog(installs),
-      connected: installs |> Enum.map(& &1.agent_id) |> Enum.uniq() |> length(),
+
+      # counted before their images: an agent that reports none is still connected
+      connected: connected |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> length(),
       failures_24h: AgentFailures.count_last_day()
     )
   end
@@ -73,11 +78,15 @@ defmodule KuiperCoordinatorWeb.Admin.ImagesLive do
         digests: digests,
         installs: Enum.sort_by(installs, & &1.hostname),
         stale: Enum.count(installs, &(&1.image.source != "" and &1.image.update_available)),
-        checked?: Enum.any?(installs, &(&1.image.checked_at > 0))
+        checked?: checked?(for(i <- installs, i.image.source != "", do: i.image))
       }
     end)
     |> Enum.sort_by(& &1.name)
   end
+
+  # one host's check says nothing about another host's copy
+  defp checked?([]), do: false
+  defp checked?(images), do: Enum.all?(images, &(&1.checked_at > 0 and &1.check_error == ""))
 
   defp target(%{updating: nil}), do: nil
   defp target(%{updating: name, catalog: catalog}), do: Enum.find(catalog, &(&1.name == name))

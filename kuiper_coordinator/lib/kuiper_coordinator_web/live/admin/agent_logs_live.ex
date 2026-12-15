@@ -104,10 +104,11 @@ defmodule KuiperCoordinatorWeb.Admin.AgentLogsLive do
     %{agent: agent, min_level: min_level, last_id: last_id, live?: live?, q: q} = socket.assigns
 
     if live? do
+      # with a search, lines that don't match still move the cursor on. read before the lines: a batch
+      # stored in between is above it and comes with the next message
+      newest = if q, do: max(last_id, Agents.last_log_id(agent.agent_id)), else: last_id
       lines = Agents.logs_after(agent.agent_id, min_level, last_id, @page_size, q)
-      # with a search, lines that don't match still move the cursor on
-      last_id = if q, do: Agents.last_log_id(agent.agent_id), else: last_id
-      last_id = Enum.reduce(lines, last_id, &max(&1.id, &2))
+      last_id = Enum.reduce(lines, newest, &max(&1.id, &2))
 
       socket =
         Enum.reduce(lines, socket, &stream_insert(&2, :lines, &1, limit: -@page_size))
