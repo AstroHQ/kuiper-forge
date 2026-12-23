@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.9.0 - 2026-12-15
+#### Features
+- **(agents)** report host cpu, memory and storage in AgentStatus - (719d6f9) - *jfro*
+
+#### Bug Fixes
+- **(kuiper-agent-lib)** run one host read at a time - (026f5ff) - *jfro*
+
+- - -
 ## v0.8.0 - 2026-12-08
 #### Features
 - **(kuiper-agent-lib)** report supports_image_checks for backends that update images - (ded3269) - *jfro*
